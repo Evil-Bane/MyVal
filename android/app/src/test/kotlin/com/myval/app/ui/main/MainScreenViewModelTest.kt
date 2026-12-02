@@ -5,13 +5,20 @@ import com.myval.app.data.StoredAccountRecord
 import com.myval.app.ui.components.FAIR_PLAY_LOCK_DELAY_SECS
 import com.myval.app.ui.components.fairPlayLockRemainingSecs
 import com.myval.app.ui.components.formatDuration
+import com.myval.app.ui.components.friendlyQueueLabel
+import com.myval.app.ui.components.matchResultColor
+import com.myval.app.ui.components.matchResultTag
 import com.myval.app.ui.components.parseHexColor
+import com.myval.app.ui.components.resolveOrderedRecentOutcomes
 import com.myval.app.ui.components.stackBadgeColor
 import com.myval.app.ui.theme.ValCyan
+import com.myval.app.ui.theme.ValDrawSlate
+import com.myval.app.ui.theme.ValGreen
 import com.myval.app.ui.theme.ValRed
 import junit.framework.TestCase.assertEquals
 import junit.framework.TestCase.assertFalse
 import junit.framework.TestCase.assertNotSame
+import junit.framework.TestCase.assertTrue
 import org.junit.Test
 
 class MainScreenViewModelTest {
@@ -72,5 +79,64 @@ class MainScreenViewModelTest {
         assertEquals(1, fairPlayLockRemainingSecs(firstSeenElapsedMs = 1_000L, nowElapsedMs = 15_999L))
         assertEquals(0, fairPlayLockRemainingSecs(firstSeenElapsedMs = 1_000L, nowElapsedMs = 16_000L))
         assertEquals(0, fairPlayLockRemainingSecs(firstSeenElapsedMs = 1_000L, nowElapsedMs = 45_000L))
+    }
+
+    @Test
+    fun resolveOrderedRecentOutcomes_ordersOldestToNewest() {
+        // API gives newest-first: [Win(+1), Draw(0), Loss(-1), Win(+1), Loss(-1), Win(+1 ignored)]
+        val apiOutcomes = listOf<Byte>(1, 0, -1, 1, -1, 1)
+        val ordered = resolveOrderedRecentOutcomes(outcomes = apiOutcomes)
+        // Expected left-to-right Oldest -> Newest across the latest 5: [-1, 1, -1, 0, 1]
+        assertEquals(listOf(-1, 1, -1, 0, 1), ordered)
+
+        val fallbackOrdered = resolveOrderedRecentOutcomes(
+            outcomes = emptyList(),
+            fallbackWins = listOf(true, false, true),
+        )
+        // Newest-first [Win, Loss, Win] -> Oldest-to-Newest [Win, Loss, Win]; test distinct [true, false, false]
+        assertEquals(listOf(1, -1, 1), fallbackOrdered)
+        assertEquals(
+            listOf(-1, 1, -1),
+            resolveOrderedRecentOutcomes(
+                outcomes = emptyList(),
+                fallbackWins = listOf(false, true, false),
+            ),
+        )
+        assertEquals(
+            listOf(1, -1, 1, -1),
+            resolveOrderedRecentOutcomes(
+                outcomes = emptyList(),
+                fallbackWins = listOf(false, true, false, true),
+            ),
+        )
+    }
+
+    @Test
+    fun matchResultHelpers_distinguishWinLossAndDraw() {
+        assertEquals(ValGreen, matchResultColor(won = true, isDraw = false))
+        assertEquals(ValRed, matchResultColor(won = false, isDraw = false))
+        assertEquals(ValDrawSlate, matchResultColor(won = false, isDraw = true))
+        assertEquals("WIN", matchResultTag(won = true, isDraw = false))
+        assertEquals("LOSS", matchResultTag(won = false, isDraw = false))
+        assertEquals("DRAW", matchResultTag(won = false, isDraw = true))
+        assertEquals("TDM", friendlyQueueLabel("hurm"))
+        assertEquals("Competitive", friendlyQueueLabel("competitive"))
+    }
+
+    @Test
+    fun storedAccountRecord_supportsNeedsReauthAndVaultUa() {
+        val fresh = StoredAccountRecord(
+            puuid = "p1",
+            riotId = "Agent#TAG",
+            region = "ap",
+            shard = "ap",
+            expiresAtEpochSecs = 9999L,
+            sessionJson = "{}",
+        )
+        assertFalse(fresh.needsReauth)
+        val expired = fresh.copy(needsReauth = true)
+        assertTrue(expired.needsReauth)
+        val vault = AccountVault(activePuuid = "p1", accounts = listOf(expired), webUserAgent = "Mozilla/5.0 TestUA")
+        assertEquals("Mozilla/5.0 TestUA", vault.webUserAgent)
     }
 }

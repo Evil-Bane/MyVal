@@ -35,6 +35,7 @@ import androidx.compose.material.icons.automirrored.filled.Login
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.SwitchAccount
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -75,7 +76,9 @@ import com.myval.app.ui.theme.TextPrimary
 import com.myval.app.ui.theme.TextSecondary
 import com.myval.app.ui.theme.ValAmber
 import com.myval.app.ui.theme.ValCyan
+import com.myval.app.ui.theme.ValDrawSlate
 import com.myval.app.ui.theme.ValGold
+import com.myval.app.ui.theme.ValGreen
 import com.myval.app.ui.theme.ValPurple
 import com.myval.app.ui.theme.ValRed
 
@@ -447,4 +450,118 @@ fun fairPlayLockRemainingSecs(firstSeenElapsedMs: Long, nowElapsedMs: Long): Int
     val elapsedMs = nowElapsedMs - firstSeenElapsedMs
     if (elapsedMs >= delayMs) return 0
     return ((delayMs - elapsedMs + 999L) / 1_000L).toInt().coerceAtLeast(1)
+}
+
+/** Canonical match result color: slate for draws, green for wins, red for losses. */
+fun matchResultColor(won: Boolean, isDraw: Boolean): Color = when {
+    isDraw -> ValDrawSlate
+    won -> ValGreen
+    else -> ValRed
+}
+
+/** Canonical match result label matching [matchResultColor]. */
+fun matchResultTag(won: Boolean, isDraw: Boolean): String = when {
+    isDraw -> "DRAW"
+    won -> "WIN"
+    else -> "LOSS"
+}
+
+/** Human-readable Valorant queue name shared across Career, Profile, and Match Detail views. */
+fun friendlyQueueLabel(rawQueue: String): String = when (rawQueue.trim().lowercase()) {
+    "competitive" -> "Competitive"
+    "unrated" -> "Unrated"
+    "swiftplay" -> "Swiftplay"
+    "deathmatch" -> "Deathmatch"
+    "spikerush" -> "Spike Rush"
+    "hurm" -> "TDM"
+    "ggteam" -> "Escalation"
+    "premier" -> "Premier"
+    "custom" -> "Custom"
+    else -> rawQueue.replaceFirstChar { it.uppercase() }.ifBlank { "Match" }
+}
+
+/**
+ * Converts newest-first API match outcomes (up to [maxCount]) into chronological
+ * oldest-to-newest order (`+1` win, `0` draw, `-1` loss) for left-to-right dots.
+ */
+fun resolveOrderedRecentOutcomes(
+    outcomes: List<Byte>,
+    fallbackWins: List<Boolean> = emptyList(),
+    maxCount: Int = 5,
+): List<Int> = when {
+    outcomes.isNotEmpty() -> outcomes.take(maxCount).map { it.toInt() }.reversed()
+    fallbackWins.isNotEmpty() -> fallbackWins.take(maxCount).map { if (it) 1 else -1 }.reversed()
+    else -> emptyList()
+}
+
+/**
+ * Shared warning banner shown above cached tab content when the active Riot session expired
+ * or needs re-authentication, without wiping already loaded data.
+ */
+@Composable
+fun SessionExpiredBanner(
+    message: String = "Riot session expired — showing cached data. Sign in again to resume live sync.",
+    onOpenLogin: () -> Unit,
+    onOpenAccounts: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        color = ValAmber.copy(alpha = 0.12f),
+        shape = SharpCardShape,
+        modifier = modifier
+            .fillMaxWidth()
+            .border(1.dp, ValAmber.copy(alpha = 0.55f), SharpCardShape),
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Default.Warning,
+                    contentDescription = "Session expired",
+                    tint = ValAmber,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "RIOT SESSION EXPIRED",
+                    color = ValAmber,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Black,
+                    letterSpacing = 0.7.sp,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = message,
+                color = TextPrimary,
+                fontSize = 11.5.sp,
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = onOpenLogin,
+                    shape = SharpButtonShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = ValRed),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Login,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text("Sign In Again", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                }
+                if (onOpenAccounts != null) {
+                    OutlinedButton(
+                        onClick = onOpenAccounts,
+                        shape = SharpButtonShape,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Text("Accounts", fontSize = 11.5.sp, color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+    }
 }

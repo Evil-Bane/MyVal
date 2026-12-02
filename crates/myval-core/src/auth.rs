@@ -8,7 +8,7 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::error::MyValError;
-use crate::models::auth::{RegionShard, RiotSession};
+use crate::models::auth::{RefreshedSessionBundle, RegionShard, RiotSession};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedRedirectTokens {
@@ -151,10 +151,10 @@ pub fn build_riot_headers(
     Ok(headers)
 }
 
-/// Completes on-device Riot Sign-On after the visible WebView redirects with tokens.
-pub async fn complete_auth_from_redirect_url(
+async fn complete_auth_from_redirect_url_with_fallback(
     http: &reqwest::Client,
     redirect_url: &str,
+    fallback_region: Option<(&str, &str)>,
 ) -> Result<RiotSession, MyValError> {
     let tokens = parse_redirect_url(redirect_url)?;
 
@@ -186,6 +186,9 @@ pub async fn complete_auth_from_redirect_url(
     let entitlements_token = ent_resp.json::<EntitlementsResp>().await?.entitlements_token;
 
     let user_resp = user_res?;
+    if user_resp.status().as_u16() == 401 {
+        return Err(MyValError::Unauthorized("Access token rejected by Riot userinfo".to_string()));
+    }
     if !user_resp.status().is_success() {
         return Err(MyValError::Api {
             status: user_resp.status().as_u16(),
@@ -196,16 +199,43 @@ pub async fn complete_auth_from_redirect_url(
     let acct = user_info.acct.unwrap_or_default();
 
     let geo_resp = geo_res?;
-    let region_raw = if geo_resp.status().is_success() {
-        geo_resp
+    let geo_status = geo_resp.status().as_u16();
+    let rs = if geo_resp.status().is_success() {
+        let region_raw = geo_resp
             .json::<RiotGeoResp>()
             .await
             .map(|g| g.affinities.live)
-            .unwrap_or_else(|_| "na".to_string())
+            .unwrap_or_default();
+        if region_raw.trim().is_empty() {
+            if let Some((reg, sh)) = fallback_region {
+                RegionShard {
+                    region: reg.to_string(),
+                    shard: sh.to_string(),
+                }
+            } else {
+                return Err(MyValError::Network(
+                    "Riot geo service returned empty affinity — please retry".to_string(),
+                ));
+            }
+        } else {
+            region_to_shard(&region_raw)
+        }
+    } else if let Some((reg, sh)) = fallback_region {
+        if geo_status == 401 {
+            return Err(MyValError::Unauthorized("Access token rejected by riot-geo".to_string()));
+        }
+        RegionShard {
+            region: reg.to_string(),
+            shard: sh.to_string(),
+        }
+    } else if geo_status == 401 {
+        return Err(MyValError::Unauthorized("Access token rejected by riot-geo".to_string()));
     } else {
-        "na".to_string()
+        return Err(MyValError::Api {
+            status: geo_status,
+            message: "Failed to detect Riot server region — please retry".to_string(),
+        });
     };
-    let rs = region_to_shard(&region_raw);
 
     Ok(RiotSession {
         puuid: user_info.sub,
@@ -220,40 +250,149 @@ pub async fn complete_auth_from_redirect_url(
     })
 }
 
-/// Silently refreshes an existing Riot session using the WebView's `auth.riotgames.com` cookies.
-pub async fn refresh_session_from_cookie(
+/// Completes on-device Riot Sign-On after the visible WebView redirects with tokens.
+pub async fn complete_auth_from_redirect_url(
+    http: &reqwest::Client,
+    redirect_url: &str,
+) -> Result<RiotSession, MyValError> {
+    complete_auth_from_redirect_url_with_fallback(http, redirect_url, None).await
+}
+
+/// Merges `Set-Cookie` response headers into an existing Riot `Cookie` header string,
+/// preserving long-lived sliding cookies (`tdid`, `csid`, `clid`, `sub`, `ssid`) across refreshes.
+pub fn merge_cookie_headers(existing_cookie_header: &str, set_cookies: &[String]) -> String {
+    let mut order: Vec<String> = Vec::new();
+    let mut values: HashMap<String, String> = HashMap::new();
+
+    for part in existing_cookie_header.split(';') {
+        let trimmed = part.trim();
+        if let Some((name, val)) = trimmed.split_once('=') {
+            let clean_name = name.trim().to_string();
+            let clean_val = val.trim().to_string();
+            if !clean_name.is_empty() && !clean_val.is_empty() {
+                if !values.contains_key(&clean_name) {
+                    order.push(clean_name.clone());
+                }
+                values.insert(clean_name, clean_val);
+            }
+        }
+    }
+
+    for sc in set_cookies {
+        let first_pair = sc.split(';').next().unwrap_or("").trim();
+        if let Some((name, val)) = first_pair.split_once('=') {
+            let clean_name = name.trim().to_string();
+            let clean_val = val.trim().to_string();
+            if clean_name.is_empty() {
+                continue;
+            }
+            if clean_val.is_empty() || clean_val.eq_ignore_ascii_case("deleted") {
+                values.remove(&clean_name);
+                order.retain(|n| n != &clean_name);
+            } else {
+                if !values.contains_key(&clean_name) {
+                    order.push(clean_name.clone());
+                }
+                values.insert(clean_name, clean_val);
+            }
+        }
+    }
+
+    order
+        .into_iter()
+        .filter_map(|k| values.get(&k).map(|v| format!("{k}={v}")))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+const DEFAULT_MOBILE_USER_AGENT: &str =
+    "Mozilla/5.0 (Linux; Android 15; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+
+/// Silently refreshes an existing Riot session using `auth.riotgames.com` SSO cookies,
+/// returning both the fresh session AND the rotated merged cookie header string.
+pub async fn refresh_session_from_cookie_bundle(
     http: &reqwest::Client,
     cookie_header: &str,
-) -> Result<RiotSession, MyValError> {
-    let trimmed = cookie_header.trim();
-    if trimmed.is_empty() {
+    user_agent: Option<&str>,
+    fallback_region: Option<(&str, &str)>,
+) -> Result<RefreshedSessionBundle, MyValError> {
+    let mut merged_cookies = cookie_header.trim().to_string();
+    if merged_cookies.is_empty() {
         return Err(MyValError::Unauthorized(
             "No Riot SSO cookies present".to_string(),
         ));
     }
+    let ua = user_agent
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_MOBILE_USER_AGENT);
     let no_redirect = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent("Mozilla/5.0 (Linux; Android 15; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+        .user_agent(ua)
         .timeout(std::time::Duration::from_secs(15))
         .build()?;
 
-    let resp = no_redirect
-        .get(build_riot_login_url())
-        .header(reqwest::header::COOKIE, trimmed)
-        .send()
-        .await?;
+    let mut current_url = build_riot_login_url();
+    for _hop in 0..4 {
+        let resp = no_redirect
+            .get(&current_url)
+            .header(reqwest::header::COOKIE, &merged_cookies)
+            .send()
+            .await?;
 
-    if let Some(loc) = resp
-        .headers()
-        .get(reqwest::header::LOCATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        if loc.contains("access_token=") {
-            return complete_auth_from_redirect_url(http, loc).await;
+        let set_cookies: Vec<String> = resp
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(ToString::to_string))
+            .collect();
+        if !set_cookies.is_empty() {
+            merged_cookies = merge_cookie_headers(&merged_cookies, &set_cookies);
         }
+
+        let Some(loc) = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+        else {
+            break;
+        };
+
+        if loc.contains("access_token=") {
+            let session =
+                complete_auth_from_redirect_url_with_fallback(http, &loc, fallback_region).await?;
+            return Ok(RefreshedSessionBundle {
+                session,
+                merged_cookies,
+            });
+        }
+
+        let next_url = if loc.starts_with('/') {
+            format!("https://auth.riotgames.com{loc}")
+        } else {
+            loc
+        };
+        if !next_url.starts_with("https://auth.riotgames.com/") {
+            break;
+        }
+        current_url = next_url;
     }
 
     Err(MyValError::Unauthorized(
-        "Riot SSO cookie requires re-authentication".to_string(),
+        "Riot SSO cookie expired — re-authentication required".to_string(),
     ))
+}
+
+pub async fn refresh_session_from_cookie(
+    http: &reqwest::Client,
+    cookie_header: &str,
+) -> Result<RiotSession, MyValError> {
+    refresh_session_from_cookie_bundle(http, cookie_header, None, None)
+        .await
+        .map(|b| b.session)
+}
+
+pub fn serialize_session_json(session: &crate::models::auth::RiotSession) -> String {
+    serde_json::to_string(session).unwrap_or_default()
 }

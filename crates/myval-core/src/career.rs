@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use reqwest::header::HeaderMap;
 use serde::Deserialize;
@@ -7,16 +7,17 @@ use url::Url;
 use crate::auth::region_to_shard;
 use crate::cache::LocalCache;
 use crate::error::MyValError;
-use crate::models::assets::MapInfo;
+use crate::models::assets::{MapInfo, SeasonInfo};
 use crate::models::auth::RiotSession;
 use crate::models::career::{
     AccountPenalty, AgentPerformanceStat, CareerSnapshot, CompetitiveMatchUpdate,
-    ContractProgressSnapshot, MatchDetailSnapshot, MatchHistoryItem, MissionProgress,
-    PlayerProfileSnapshot, ReplayPlayerSnapshot, RoundKillEvent, RoundReplayData, ScoreboardPlayer,
+    ContractProgressSnapshot, MapPerformanceStat, MatchDetailSnapshot, MatchHistoryItem,
+    MatchPartyBadge, MatchWeaponStat, MissionProgress, PlayerDuelRecord, PlayerProfileSnapshot,
+    ReplayPlayerSnapshot, RoundKillEvent, RoundReplayData, ScoreboardPlayer,
 };
 use crate::pd::{
-    build_rank_info, fetch_names_batched, fetch_player_mmr, fetch_recent_match_ids, pd_base,
-    resolve_current_act_info,
+    build_rank_info, fetch_names_batched, fetch_player_mmr_ext, fetch_recent_match_ids_ext,
+    pd_base, resolve_current_act_info,
 };
 use crate::rate_limit::RateLimiter;
 
@@ -25,40 +26,52 @@ pub const PLAYER_PROFILE_CACHE_TTL_SECS: i64 = 5 * 60;
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 struct RawCompUpdatesResp {
+    #[serde(deserialize_with = "null_to_default")]
     pub matches: Vec<RawCompUpdateEntry>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 struct RawCompUpdateEntry {
-    #[serde(rename = "MatchID")]
+    #[serde(rename = "MatchID", deserialize_with = "null_to_default")]
     pub match_id: String,
-    #[serde(rename = "MapID")]
+    #[serde(rename = "MapID", deserialize_with = "null_to_default")]
     pub map_id: String,
     pub match_start_time: i64,
     pub tier_after_update: i32,
+    pub tier_before_update: i32,
     pub ranked_rating_after_update: i32,
     pub ranked_rating_earned: i32,
+    #[serde(deserialize_with = "null_to_default")]
+    pub competitive_movement: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct RawMatchDetailResp {
     pub match_info: RawMatchInfo,
+    #[serde(deserialize_with = "null_to_default")]
     pub players: Vec<RawMatchPlayer>,
+    #[serde(deserialize_with = "null_to_default")]
     pub teams: Vec<RawMatchTeam>,
+    #[serde(deserialize_with = "null_to_default")]
     pub round_results: Vec<RawRoundResult>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct RawMatchInfo {
+    #[serde(deserialize_with = "null_to_default")]
     pub match_id: String,
+    #[serde(deserialize_with = "null_to_default")]
     pub map_id: String,
     pub game_length_millis: i64,
     pub game_start_millis: i64,
-    #[serde(rename = "queueID")]
+    #[serde(rename = "queueID", deserialize_with = "null_to_default")]
     pub queue_id: String,
+    #[serde(deserialize_with = "null_to_default")]
+    pub provisioning_flow: String,
+    pub is_ranked: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -133,14 +146,30 @@ pub async fn fetch_match_party_map(
         .request_json(|| http.get(&url).headers(headers.clone()))
         .await
         .ok()?;
+    let effective_q = resolve_match_queue_id(&raw.match_info);
     let party_map = build_cached_match_party_map(
-        &raw.match_info.queue_id,
+        &effective_q,
         raw.players
             .iter()
             .map(|p| (p.subject.as_str(), p.party_id.as_str())),
     );
     let _ = cache.put_cached_match_party_map(match_id, &party_map);
     Some(party_map)
+}
+
+fn resolve_match_queue_id(info: &RawMatchInfo) -> String {
+    let q = info.queue_id.trim();
+    if info.provisioning_flow.eq_ignore_ascii_case("CustomGame") || q.eq_ignore_ascii_case("custom") {
+        "custom".to_string()
+    } else if q.is_empty() {
+        if info.is_ranked == Some(false) {
+            "custom".to_string()
+        } else {
+            "competitive".to_string()
+        }
+    } else {
+        q.to_string()
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -151,6 +180,16 @@ struct RawPlayerStats {
     pub kills: i32,
     pub deaths: i32,
     pub assists: i32,
+    pub ability_casts: Option<RawAbilityCasts>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawAbilityCasts {
+    pub grenade_casts: i32,
+    pub ability1_casts: i32,
+    pub ability2_casts: i32,
+    pub ultimate_casts: i32,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -175,6 +214,8 @@ struct RawRoundResult {
     pub round_num: u32,
     #[serde(deserialize_with = "null_to_default")]
     pub round_result: String,
+    #[serde(deserialize_with = "null_to_default")]
+    pub round_ceremony: String,
     #[serde(deserialize_with = "null_to_default")]
     pub winning_team: String,
     pub plant_round_time: i64,
@@ -207,15 +248,31 @@ struct RawGameCoords {
 struct RawRoundPlayerStat {
     #[serde(deserialize_with = "null_to_default")]
     pub subject: String,
+    pub score: i32,
     #[serde(deserialize_with = "null_to_default")]
     pub damage: Vec<RawRoundDamage>,
     #[serde(deserialize_with = "null_to_default")]
     pub kills: Vec<RawRoundKill>,
+    pub economy: Option<RawRoundEconomy>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawRoundEconomy {
+    pub loadout_value: i32,
+    #[serde(deserialize_with = "null_to_default")]
+    pub weapon: String,
+    #[serde(deserialize_with = "null_to_default")]
+    pub armor: String,
+    pub remaining: i32,
+    pub spent: i32,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct RawRoundDamage {
+    #[serde(deserialize_with = "null_to_default")]
+    pub receiver: String,
     pub damage: i32,
     pub headshots: i32,
     pub bodyshots: i32,
@@ -230,6 +287,8 @@ struct RawRoundKill {
     pub killer: String,
     #[serde(deserialize_with = "null_to_default")]
     pub victim: String,
+    #[serde(deserialize_with = "null_to_default")]
+    pub assistants: Vec<String>,
     #[serde(deserialize_with = "null_to_default")]
     pub victim_location: RawGameCoords,
     #[serde(deserialize_with = "null_to_default")]
@@ -301,6 +360,7 @@ fn resolve_finishing_weapon(
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 struct RawContractsResp {
+    #[serde(deserialize_with = "null_to_default")]
     pub contracts: Vec<RawContractEntry>,
     #[serde(deserialize_with = "null_to_default")]
     pub missions: Vec<RawMissionEntry>,
@@ -318,7 +378,7 @@ struct RawMissionEntry {
     pub expiration_time: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 struct RawContractEntry {
     #[serde(rename = "ContractDefinitionID")]
@@ -328,7 +388,7 @@ struct RawContractEntry {
     pub contract_progression: RawContractProg,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 struct RawContractProg {
     pub total_earned: i64,
@@ -455,8 +515,9 @@ pub async fn fetch_match_detail_on_shard(
     let puuids: Vec<String> = raw.players.iter().map(|p| p.subject.clone()).collect();
     let names = fetch_names_batched(http, limiter, cache, shard, headers, &puuids).await;
 
+    let effective_q = resolve_match_queue_id(&raw.match_info);
     let party_map = build_cached_match_party_map(
-        &raw.match_info.queue_id,
+        &effective_q,
         raw.players
             .iter()
             .map(|p| (p.subject.as_str(), p.party_id.as_str())),
@@ -499,6 +560,69 @@ fn resolve_match_player_name(
     agent_name.to_string()
 }
 
+fn stack_size_label(size: usize) -> String {
+    match size {
+        2 => "DUO".to_string(),
+        3 => "TRIO".to_string(),
+        n => format!("{n}-STACK"),
+    }
+}
+
+fn classify_buy_type(avg_loadout: i32, round_idx: u32) -> String {
+    if avg_loadout <= 0 {
+        return String::new();
+    }
+    if (round_idx == 0 || round_idx == 12) && avg_loadout < 2200 {
+        "Pistol".to_string()
+    } else if avg_loadout >= 3900 {
+        "Full Buy".to_string()
+    } else if avg_loadout >= 2100 {
+        "Force / Half".to_string()
+    } else {
+        "Eco".to_string()
+    }
+}
+
+fn humanize_ceremony(raw: &str) -> String {
+    let stripped = raw
+        .trim()
+        .strip_prefix("Ceremony")
+        .or_else(|| raw.trim().strip_prefix("ceremony"))
+        .unwrap_or(raw.trim());
+    if stripped.is_empty() || stripped.eq_ignore_ascii_case("Default") {
+        return String::new();
+    }
+    match stripped.to_lowercase().as_str() {
+        "teamace" => "Team Ace".to_string(),
+        "ace" => "Ace".to_string(),
+        "clutch" => "Clutch".to_string(),
+        "flawless" => "Flawless".to_string(),
+        "thrifty" => "Thrifty".to_string(),
+        "closer" => "Closer".to_string(),
+        _ => humanize_penalty_token(stripped),
+    }
+}
+
+#[derive(Default)]
+struct PlayerMatchAccum {
+    dmg_dealt: i32,
+    dmg_taken: i32,
+    headshots: i32,
+    total_shots: i32,
+    first_bloods: i32,
+    first_deaths: i32,
+    multikills_2k: u32,
+    multikills_3k: u32,
+    multikills_4k: u32,
+    aces: u32,
+    clutches_won: u32,
+    clutches_attempts: u32,
+    plants: u32,
+    defuses: u32,
+    kast_rounds: u32,
+    weapon_kills: HashMap<String, (String, Option<String>, u32)>,
+}
+
 fn parse_match_detail(
     cache: &LocalCache,
     my_puuid: &str,
@@ -516,11 +640,17 @@ fn parse_match_detail(
             ..Default::default()
         });
 
+    let effective_queue_id = resolve_match_queue_id(&raw.match_info);
+    let is_deathmatch = effective_queue_id.eq_ignore_ascii_case("deathmatch");
+    let is_tdm = effective_queue_id.eq_ignore_ascii_case("hurm");
+    let is_custom = effective_queue_id.eq_ignore_ascii_case("custom");
+
     let my_team_id = raw
         .players
         .iter()
         .find(|p| p.subject.eq_ignore_ascii_case(my_puuid))
         .map(|p| p.team_id.clone())
+        .filter(|t| !t.trim().is_empty())
         .unwrap_or_else(|| "Blue".to_string());
 
     let mut my_team_score = 0;
@@ -535,10 +665,11 @@ fn parse_match_detail(
         }
     }
 
-    let mut damage_by_puuid: HashMap<String, (i32, i32, i32)> = HashMap::new();
-    let mut first_bloods_by_puuid: HashMap<String, i32> = HashMap::new();
     let mut player_lookup: HashMap<String, (String, String, Option<String>)> = HashMap::new();
+    let mut player_agent_name: HashMap<String, String> = HashMap::new();
+    let mut player_team: HashMap<String, String> = HashMap::new();
     let mut killer_agent_by_puuid: HashMap<String, crate::models::assets::Agent> = HashMap::new();
+    let mut team_rosters: HashMap<String, HashSet<String>> = HashMap::new();
 
     for p in &raw.players {
         cache.cache_player_identity_meta(
@@ -553,11 +684,20 @@ fn parse_match_detail(
             .map(|a| a.display_name.clone())
             .unwrap_or_else(|| "Agent".to_string());
         let resolved_name = resolve_match_player_name(p, names, &agent_name);
+        let key = p.subject.to_lowercase();
+        player_agent_name.insert(key.clone(), agent_name);
+        if !p.team_id.trim().is_empty() {
+            player_team.insert(key.clone(), p.team_id.clone());
+            team_rosters
+                .entry(p.team_id.to_lowercase())
+                .or_default()
+                .insert(key.clone());
+        }
         if let Some(agent_model) = ag.as_ref() {
-            killer_agent_by_puuid.insert(p.subject.to_lowercase(), agent_model.clone());
+            killer_agent_by_puuid.insert(key.clone(), agent_model.clone());
         }
         player_lookup.insert(
-            p.subject.to_lowercase(),
+            key,
             (
                 resolved_name,
                 p.team_id.clone(),
@@ -566,19 +706,180 @@ fn parse_match_detail(
         );
     }
 
-    let mut rounds = Vec::with_capacity(raw.round_results.len());
-    for rr in &raw.round_results {
-        let mut round_kills = Vec::new();
-        for ps in &rr.player_stats {
-            let entry = damage_by_puuid
-                .entry(ps.subject.to_lowercase())
-                .or_insert((0, 0, 0));
-            for d in &ps.damage {
-                entry.0 += d.damage;
-                entry.1 += d.headshots;
-                entry.2 += d.headshots + d.bodyshots + d.legshots;
+    // Exact in-match party stacks (ignored for Deathmatch & Custom games).
+    let mut party_groups: Vec<MatchPartyBadge> = Vec::new();
+    let mut player_party_meta: HashMap<String, (String, String, u32)> = HashMap::new();
+    if !is_deathmatch && !is_custom {
+        let mut by_party: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
+        for p in &raw.players {
+            let pid = p.party_id.trim().to_lowercase();
+            if is_valid_riot_party_id(&pid) {
+                let key = p.subject.to_lowercase();
+                let disp = player_lookup
+                    .get(&key)
+                    .map(|(n, _, _)| n.clone())
+                    .unwrap_or_else(|| "Player".to_string());
+                by_party
+                    .entry(pid)
+                    .or_default()
+                    .push((key, disp, p.team_id.clone()));
             }
+        }
+        let mut stack_list: Vec<(String, Vec<(String, String, String)>)> = by_party
+            .into_iter()
+            .filter(|(_, members)| members.len() >= 2)
+            .collect();
+        stack_list.sort_by(|a, b| {
+            let a_mine = a.1.iter().any(|(k, _, _)| k.eq_ignore_ascii_case(my_puuid));
+            let b_mine = b.1.iter().any(|(k, _, _)| k.eq_ignore_ascii_case(my_puuid));
+            b.1.len()
+                .cmp(&a.1.len())
+                .then_with(|| b_mine.cmp(&a_mine))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        for (idx, (_, members)) in stack_list.into_iter().enumerate() {
+            let group_id = format!("P{}", idx + 1);
+            let label = stack_size_label(members.len());
+            let size = members.len() as u32;
+            let team_id = members
+                .first()
+                .map(|(_, _, t)| t.clone())
+                .unwrap_or_default();
+            let member_names = members.iter().map(|(_, n, _)| n.clone()).collect();
+            for (k, _, _) in members {
+                player_party_meta.insert(k, (group_id.clone(), label.clone(), size));
+            }
+            party_groups.push(MatchPartyBadge {
+                group_id,
+                label,
+                team_id,
+                member_names,
+            });
+        }
+    }
+
+    let my_key = my_puuid.trim().to_lowercase();
+    let mut accum: HashMap<String, PlayerMatchAccum> = HashMap::new();
+    let mut duels_map: HashMap<String, PlayerDuelRecord> = HashMap::new();
+    let mut my_weapon_kills: HashMap<String, MatchWeaponStat> = HashMap::new();
+    let mut all_weapon_kills: HashMap<String, MatchWeaponStat> = HashMap::new();
+
+    let track_clutches = !is_deathmatch && !is_tdm && team_rosters.len() >= 2;
+    let mut rounds = Vec::with_capacity(raw.round_results.len());
+
+    for rr in &raw.round_results {
+        if !rr.bomb_planter.trim().is_empty() {
+            accum
+                .entry(rr.bomb_planter.trim().to_lowercase())
+                .or_default()
+                .plants += 1;
+        }
+        if !rr.bomb_defuser.trim().is_empty() {
+            accum
+                .entry(rr.bomb_defuser.trim().to_lowercase())
+                .or_default()
+                .defuses += 1;
+        }
+
+        let mut my_loadout_sum = 0i32;
+        let mut my_loadout_cnt = 0i32;
+        let mut enemy_loadout_sum = 0i32;
+        let mut enemy_loadout_cnt = 0i32;
+
+        let mut round_kills = Vec::new();
+        let mut round_kill_counts: HashMap<String, u32> = HashMap::new();
+        let mut round_killers: HashSet<String> = HashSet::new();
+        let mut round_assisters: HashSet<String> = HashSet::new();
+        let mut round_deaths: HashMap<String, Vec<(String, f64)>> = HashMap::new();
+
+        for ps in &rr.player_stats {
+            let att_key = ps.subject.trim().to_lowercase();
+            if let Some(econ) = &ps.economy {
+                if econ.loadout_value > 0 {
+                    let is_ally_team = player_team
+                        .get(&att_key)
+                        .map(|t| t.eq_ignore_ascii_case(&my_team_id))
+                        .unwrap_or(false);
+                    if is_ally_team {
+                        my_loadout_sum += econ.loadout_value;
+                        my_loadout_cnt += 1;
+                    } else if !is_deathmatch {
+                        enemy_loadout_sum += econ.loadout_value;
+                        enemy_loadout_cnt += 1;
+                    }
+                }
+            }
+
+            for d in &ps.damage {
+                let rec_key = d.receiver.trim().to_lowercase();
+                if !rec_key.is_empty() && rec_key == att_key {
+                    continue;
+                }
+                {
+                    let att_acc = accum.entry(att_key.clone()).or_default();
+                    att_acc.dmg_dealt += d.damage;
+                    att_acc.headshots += d.headshots;
+                    att_acc.total_shots += d.headshots + d.bodyshots + d.legshots;
+                }
+                if !rec_key.is_empty() {
+                    accum.entry(rec_key.clone()).or_default().dmg_taken += d.damage;
+                    if att_key == my_key {
+                        let rec = duels_map.entry(rec_key.clone()).or_insert_with(|| {
+                            build_duel_skeleton(
+                                &rec_key,
+                                &player_lookup,
+                                &player_agent_name,
+                                &player_party_meta,
+                            )
+                        });
+                        rec.damage_dealt += d.damage;
+                    } else if rec_key == my_key {
+                        let rec = duels_map.entry(att_key.clone()).or_insert_with(|| {
+                            build_duel_skeleton(
+                                &att_key,
+                                &player_lookup,
+                                &player_agent_name,
+                                &player_party_meta,
+                            )
+                        });
+                        rec.damage_taken += d.damage;
+                    }
+                }
+            }
+
             for k in &ps.kills {
+                let killer_key = k.killer.trim().to_lowercase();
+                let victim_key = k.victim.trim().to_lowercase();
+                let time_secs = (k.round_time as f64 / 1000.0).max(0.0);
+
+                if !killer_key.is_empty() && killer_key != victim_key {
+                    *round_kill_counts.entry(killer_key.clone()).or_insert(0) += 1;
+                    round_killers.insert(killer_key.clone());
+                }
+                if !victim_key.is_empty() {
+                    round_deaths
+                        .entry(victim_key.clone())
+                        .or_default()
+                        .push((killer_key.clone(), time_secs));
+                }
+                for ast in &k.assistants {
+                    let ast_key = ast.trim().to_lowercase();
+                    if !ast_key.is_empty() {
+                        round_assisters.insert(ast_key.clone());
+                        if ast_key == my_key && !victim_key.is_empty() {
+                            let rec = duels_map.entry(victim_key.clone()).or_insert_with(|| {
+                                build_duel_skeleton(
+                                    &victim_key,
+                                    &player_lookup,
+                                    &player_agent_name,
+                                    &player_party_meta,
+                                )
+                            });
+                            rec.assists += 1;
+                        }
+                    }
+                }
+
                 let (v_nx, v_ny) =
                     transform_minimap_coords(k.victim_location.x, k.victim_location.y, &map_meta);
                 let killer_loc = k
@@ -590,25 +891,73 @@ fn parse_match_detail(
                 let (k_nx, k_ny) = transform_minimap_coords(killer_loc.x, killer_loc.y, &map_meta);
 
                 let (k_name, k_team, k_icon) = player_lookup
-                    .get(&k.killer.to_lowercase())
+                    .get(&killer_key)
                     .cloned()
                     .unwrap_or_else(|| ("Player".into(), "Blue".into(), None));
                 let (v_name, v_team, v_icon) = player_lookup
-                    .get(&k.victim.to_lowercase())
+                    .get(&victim_key)
                     .cloned()
                     .unwrap_or_else(|| ("Player".into(), "Red".into(), None));
                 let (weapon_name, weapon_icon) = resolve_finishing_weapon(
                     cache,
                     &k.finishing_damage,
-                    killer_agent_by_puuid.get(&k.killer.to_lowercase()),
+                    killer_agent_by_puuid.get(&killer_key),
                 );
+
+                if !killer_key.is_empty() && killer_key != victim_key {
+                    let killer_acc = accum.entry(killer_key.clone()).or_default();
+                    let wkey = weapon_name.to_lowercase();
+                    let w_entry = killer_acc
+                        .weapon_kills
+                        .entry(wkey.clone())
+                        .or_insert_with(|| (weapon_name.clone(), weapon_icon.clone(), 0));
+                    w_entry.2 += 1;
+
+                    let all_w = all_weapon_kills.entry(wkey.clone()).or_insert_with(|| MatchWeaponStat {
+                        weapon_name: weapon_name.clone(),
+                        weapon_icon: weapon_icon.clone(),
+                        kills: 0,
+                    });
+                    all_w.kills += 1;
+
+                    if killer_key == my_key {
+                        let my_w = my_weapon_kills.entry(wkey).or_insert_with(|| MatchWeaponStat {
+                            weapon_name: weapon_name.clone(),
+                            weapon_icon: weapon_icon.clone(),
+                            kills: 0,
+                        });
+                        my_w.kills += 1;
+
+                        if !victim_key.is_empty() {
+                            let rec = duels_map.entry(victim_key.clone()).or_insert_with(|| {
+                                build_duel_skeleton(
+                                    &victim_key,
+                                    &player_lookup,
+                                    &player_agent_name,
+                                    &player_party_meta,
+                                )
+                            });
+                            rec.kills += 1;
+                        }
+                    } else if victim_key == my_key {
+                        let rec = duels_map.entry(killer_key.clone()).or_insert_with(|| {
+                            build_duel_skeleton(
+                                &killer_key,
+                                &player_lookup,
+                                &player_agent_name,
+                                &player_party_meta,
+                            )
+                        });
+                        rec.deaths += 1;
+                    }
+                }
 
                 let player_positions =
                     build_replay_player_snapshots(&k.player_locations, &player_lookup, &map_meta);
 
                 round_kills.push(RoundKillEvent {
                     round_num: rr.round_num + 1,
-                    time_in_round_secs: (k.round_time as f64 / 1000.0).max(0.0),
+                    time_in_round_secs: time_secs,
                     killer_puuid: k.killer.clone(),
                     killer_name: k_name,
                     killer_team: k_team,
@@ -627,16 +976,118 @@ fn parse_match_detail(
                 });
             }
         }
+
         round_kills.sort_by(|a, b| {
             a.time_in_round_secs
                 .partial_cmp(&b.time_in_round_secs)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+
         if let Some(fb) = round_kills.first() {
-            *first_bloods_by_puuid
-                .entry(fb.killer_puuid.to_lowercase())
-                .or_insert(0) += 1;
+            let fk = fb.killer_puuid.trim().to_lowercase();
+            let fd = fb.victim_puuid.trim().to_lowercase();
+            if !fk.is_empty() && fk != fd {
+                accum.entry(fk.clone()).or_default().first_bloods += 1;
+                if fk == my_key && !fd.is_empty() {
+                    duels_map
+                        .entry(fd.clone())
+                        .or_insert_with(|| {
+                            build_duel_skeleton(
+                                &fd,
+                                &player_lookup,
+                                &player_agent_name,
+                                &player_party_meta,
+                            )
+                        })
+                        .first_kills += 1;
+                }
+            }
+            if !fd.is_empty() && fk != fd {
+                accum.entry(fd.clone()).or_default().first_deaths += 1;
+                if fd == my_key && !fk.is_empty() {
+                    duels_map
+                        .entry(fk.clone())
+                        .or_insert_with(|| {
+                            build_duel_skeleton(
+                                &fk,
+                                &player_lookup,
+                                &player_agent_name,
+                                &player_party_meta,
+                            )
+                        })
+                        .first_deaths += 1;
+                }
+            }
         }
+
+        // Multikills for this round
+        for (killer_key, kcount) in &round_kill_counts {
+            let acc = accum.entry(killer_key.clone()).or_default();
+            match *kcount {
+                2 => acc.multikills_2k += 1,
+                3 => acc.multikills_3k += 1,
+                4 => acc.multikills_4k += 1,
+                n if n >= 5 => acc.aces += 1,
+                _ => {}
+            }
+        }
+
+        // 1vX clutch detection for this round
+        if track_clutches {
+            let mut alive = team_rosters.clone();
+            let mut clutch_contenders: HashSet<String> = HashSet::new();
+            for rk in &round_kills {
+                let vkey = rk.victim_puuid.trim().to_lowercase();
+                for set in alive.values_mut() {
+                    set.remove(&vkey);
+                }
+                let total_alive: usize = alive.values().map(|s| s.len()).sum();
+                for set in alive.values() {
+                    if set.len() == 1 && total_alive > 1 {
+                        if let Some(sole) = set.iter().next() {
+                            clutch_contenders.insert(sole.clone());
+                        }
+                    }
+                }
+            }
+            for contender in clutch_contenders {
+                let acc = accum.entry(contender.clone()).or_default();
+                acc.clutches_attempts += 1;
+                let won_round = player_team
+                    .get(&contender)
+                    .map(|t| t.eq_ignore_ascii_case(&rr.winning_team))
+                    .unwrap_or(false);
+                if won_round {
+                    acc.clutches_won += 1;
+                }
+            }
+        }
+
+        // KAST credit for every known player in this round
+        for (pkey, pteam) in &player_team {
+            let has_kast = round_killers.contains(pkey)
+                || round_assisters.contains(pkey)
+                || !round_deaths.contains_key(pkey)
+                || round_deaths.get(pkey).is_some_and(|deaths| {
+                    deaths.iter().any(|(killer_key, death_t)| {
+                        round_kills.iter().any(|k2| {
+                            let rk_killer = k2.killer_puuid.trim().to_lowercase();
+                            let rk_victim = k2.victim_puuid.trim().to_lowercase();
+                            rk_victim == *killer_key
+                                && rk_killer != *pkey
+                                && player_team
+                                    .get(&rk_killer)
+                                    .is_some_and(|kt| kt.eq_ignore_ascii_case(pteam))
+                                && k2.time_in_round_secs >= *death_t - 0.001
+                                && k2.time_in_round_secs <= *death_t + 5.0
+                        })
+                    })
+                });
+            if has_kast {
+                accum.entry(pkey.clone()).or_default().kast_rounds += 1;
+            }
+        }
+
         let (p_nx, p_ny) = match rr.plant_location {
             Some(loc) if loc.x.abs() > 1.0 || loc.y.abs() > 1.0 => {
                 let (nx, ny) = transform_minimap_coords(loc.x, loc.y, &map_meta);
@@ -686,10 +1137,26 @@ fn parse_match_detail(
         let defuse_player_positions =
             build_replay_player_snapshots(&rr.defuse_player_locations, &player_lookup, &map_meta);
 
+        let my_avg_loadout = if my_loadout_cnt > 0 {
+            my_loadout_sum / my_loadout_cnt
+        } else {
+            0
+        };
+        let enemy_avg_loadout = if enemy_loadout_cnt > 0 {
+            enemy_loadout_sum / enemy_loadout_cnt
+        } else {
+            0
+        };
+
         rounds.push(RoundReplayData {
             round_num: rr.round_num + 1,
             winning_team: rr.winning_team.clone(),
             end_type: rr.round_result.clone(),
+            ceremony: humanize_ceremony(&rr.round_ceremony),
+            my_team_loadout_value: my_loadout_sum,
+            enemy_team_loadout_value: enemy_loadout_sum,
+            my_team_buy_type: classify_buy_type(my_avg_loadout, rr.round_num),
+            enemy_team_buy_type: classify_buy_type(enemy_avg_loadout, rr.round_num),
             plant_time_secs,
             plant_site,
             planter_name,
@@ -705,22 +1172,56 @@ fn parse_match_detail(
         });
     }
 
-    let total_rounds = (my_team_score + enemy_team_score).max(1);
+    let num_round_results = rounds.len() as i32;
+    let total_team_rounds = (my_team_score + enemy_team_score).max(1);
+    let effective_match_rounds = if is_deathmatch || is_tdm {
+        num_round_results.max(1)
+    } else {
+        total_team_rounds.max(num_round_results).max(1)
+    };
+    let kast_denom = rounds.len().max(1) as f64;
+
     let mut scoreboard: Vec<ScoreboardPlayer> = raw
         .players
         .into_iter()
         .map(|p| {
+            let key = p.subject.trim().to_lowercase();
             let st = p.stats.clone().unwrap_or_default();
-            let r_played = st.rounds_played.max(total_rounds).max(1);
-            let (dmg, hs, shots) = damage_by_puuid
-                .get(&p.subject.to_lowercase())
-                .copied()
-                .unwrap_or((0, 0, 0));
+            let r_played = if is_deathmatch {
+                st.rounds_played.max(1)
+            } else {
+                st.rounds_played.max(effective_match_rounds).max(1)
+            };
+            let acc = accum.get(&key);
+            let dmg_dealt = acc.map(|a| a.dmg_dealt).unwrap_or(0);
+            let dmg_taken = acc.map(|a| a.dmg_taken).unwrap_or(0);
+            let hs = acc.map(|a| a.headshots).unwrap_or(0);
+            let shots = acc.map(|a| a.total_shots).unwrap_or(0);
             let hs_pct = if shots > 0 {
                 ((hs as f64 / shots as f64) * 1000.0).round() / 10.0
             } else {
                 0.0
             };
+            let kast_pct = if !rounds.is_empty() {
+                let kr = acc.map(|a| a.kast_rounds).unwrap_or(0) as f64;
+                ((kr / kast_denom) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            let (top_weapon_name, top_weapon_kills) = acc
+                .and_then(|a| {
+                    a.weapon_kills
+                        .values()
+                        .max_by_key(|(_, _, kills)| *kills)
+                        .map(|(n, _, k)| (n.clone(), *k))
+                })
+                .unwrap_or_default();
+            let casts = st.ability_casts.unwrap_or_default();
+            let g_casts = casts.grenade_casts.max(0) as u32;
+            let a1_casts = casts.ability1_casts.max(0) as u32;
+            let a2_casts = casts.ability2_casts.max(0) as u32;
+            let u_casts = casts.ultimate_casts.max(0) as u32;
+
             let agent = cache.lookup_agent(&p.character_id);
             let agent_name = agent
                 .as_ref()
@@ -728,6 +1229,11 @@ fn parse_match_detail(
                 .unwrap_or_else(|| "Agent".to_string());
             let display_name = resolve_match_player_name(&p, names, &agent_name);
             let rank = build_rank_info(cache, p.competitive_tier, 0);
+            let (party_group_id, party_group_label, party_group_size) = player_party_meta
+                .get(&key)
+                .map(|(gid, lbl, sz)| (Some(gid.clone()), Some(lbl.clone()), *sz))
+                .unwrap_or((None, None, 1));
+
             ScoreboardPlayer {
                 puuid: p.subject.clone(),
                 display_name,
@@ -737,39 +1243,106 @@ fn parse_match_detail(
                 agent_icon: agent.and_then(|a| a.display_icon),
                 rank_name: rank.tier_name,
                 rank_color: rank.color_hex,
+                party_group_id,
+                party_group_label,
+                party_group_size,
                 kills: st.kills,
                 deaths: st.deaths,
                 assists: st.assists,
                 acs: st.score / r_played,
-                adr: dmg / r_played,
+                adr: dmg_dealt / r_played,
                 hs_percent: hs_pct,
-                first_bloods: *first_bloods_by_puuid
-                    .get(&p.subject.to_lowercase())
-                    .unwrap_or(&0),
+                kast_percent: kast_pct,
+                damage_dealt: dmg_dealt,
+                damage_taken: dmg_taken,
+                damage_delta_per_round: (dmg_dealt - dmg_taken) / r_played,
+                first_bloods: acc.map(|a| a.first_bloods).unwrap_or(0),
+                first_deaths: acc.map(|a| a.first_deaths).unwrap_or(0),
+                multikills_2k: acc.map(|a| a.multikills_2k).unwrap_or(0),
+                multikills_3k: acc.map(|a| a.multikills_3k).unwrap_or(0),
+                multikills_4k: acc.map(|a| a.multikills_4k).unwrap_or(0),
+                aces: acc.map(|a| a.aces).unwrap_or(0),
+                clutches_won: acc.map(|a| a.clutches_won).unwrap_or(0),
+                clutches_attempts: acc.map(|a| a.clutches_attempts).unwrap_or(0),
+                plants: acc.map(|a| a.plants).unwrap_or(0),
+                defuses: acc.map(|a| a.defuses).unwrap_or(0),
+                top_weapon_name,
+                top_weapon_kills,
+                ability_casts_total: g_casts + a1_casts + a2_casts + u_casts,
+                grenade_casts: g_casts,
+                ability1_casts: a1_casts,
+                ability2_casts: a2_casts,
+                ultimate_casts: u_casts,
             }
         })
         .collect();
 
     scoreboard.sort_by(|a, b| b.acs.cmp(&a.acs));
 
+    let my_party_label = scoreboard
+        .iter()
+        .find(|p| p.is_me)
+        .and_then(|p| p.party_group_label.clone());
+
+    let mut duels: Vec<PlayerDuelRecord> = duels_map.into_values().collect();
+    duels.sort_by(|a, b| {
+        (b.kills + b.deaths)
+            .cmp(&(a.kills + a.deaths))
+            .then_with(|| b.damage_dealt.cmp(&a.damage_dealt))
+    });
+
+    let mut weapon_stats: Vec<MatchWeaponStat> = if !my_weapon_kills.is_empty() {
+        my_weapon_kills.into_values().collect()
+    } else {
+        all_weapon_kills.into_values().collect()
+    };
+    weapon_stats.sort_by(|a, b| b.kills.cmp(&a.kills).then_with(|| a.weapon_name.cmp(&b.weapon_name)));
+
     MatchDetailSnapshot {
         match_id: raw.match_info.match_id,
         map_name: map_meta.display_name,
         map_splash: map_meta.list_view_icon.or(map_meta.splash),
         map_minimap_icon: map_meta.display_icon,
-        queue_id: if raw.match_info.queue_id.is_empty() {
-            "competitive".to_string()
-        } else {
-            raw.match_info.queue_id
-        },
+        queue_id: effective_queue_id,
         start_time_epoch_secs: raw.match_info.game_start_millis / 1000,
         duration_secs: raw.match_info.game_length_millis / 1000,
         my_team_id,
         my_team_score,
         enemy_team_score,
         won,
+        my_party_label,
+        party_groups,
         scoreboard,
         rounds,
+        duels,
+        weapon_stats,
+    }
+}
+
+fn build_duel_skeleton(
+    opp_key: &str,
+    player_lookup: &HashMap<String, (String, String, Option<String>)>,
+    player_agent_name: &HashMap<String, String>,
+    player_party_meta: &HashMap<String, (String, String, u32)>,
+) -> PlayerDuelRecord {
+    let (name, _, icon) = player_lookup
+        .get(opp_key)
+        .cloned()
+        .unwrap_or_else(|| ("Opponent".to_string(), String::new(), None));
+    let agent = player_agent_name
+        .get(opp_key)
+        .cloned()
+        .unwrap_or_else(|| "Agent".to_string());
+    let party_label = player_party_meta
+        .get(opp_key)
+        .map(|(_, lbl, _)| lbl.clone());
+    PlayerDuelRecord {
+        opponent_puuid: opp_key.to_string(),
+        opponent_name: name,
+        opponent_agent: agent,
+        opponent_agent_icon: icon,
+        party_label,
+        ..Default::default()
     }
 }
 
@@ -872,43 +1445,59 @@ pub async fn fetch_account_penalties(
     out
 }
 
-pub async fn fetch_career_snapshot(
-    http: &reqwest::Client,
-    limiter: &RateLimiter,
+fn check_unauthorized_errs<'a>(
+    errs: impl IntoIterator<Item = Option<&'a MyValError>>,
+) -> Result<(), MyValError> {
+    for err in errs.into_iter().flatten() {
+        if err.is_unauthorized() {
+            return Err(MyValError::Unauthorized(err.to_string()));
+        }
+    }
+    Ok(())
+}
+
+fn build_rr_trend(
     cache: &LocalCache,
-    session: &RiotSession,
-    headers: &HeaderMap,
-) -> Result<CareerSnapshot, MyValError> {
-    let comp_url = format!(
-        "{}/mmr/v1/players/{}/competitiveupdates?startIndex=0&endIndex=12&queue=competitive",
-        pd_base(&session.shard),
-        session.puuid
-    );
-    let contracts_url = format!(
-        "{}/contracts/v1/contracts/{}",
-        pd_base(&session.shard),
-        session.puuid
-    );
-
-    let (mmr_summary, comp_opt, contracts_opt, recent_ids, penalties) = tokio::join!(
-        fetch_player_mmr(http, limiter, cache, &session.shard, headers, &session.puuid),
-        limiter.request_json_opt::<RawCompUpdatesResp, _>(|| http.get(&comp_url).headers(headers.clone())),
-        limiter.request_json_opt::<RawContractsResp, _>(|| http.get(&contracts_url).headers(headers.clone())),
-        fetch_recent_match_ids(http, limiter, cache, &session.shard, headers, &session.puuid, 10),
-        fetch_account_penalties(http, limiter, session, headers),
-    );
-
-    let comp_entries = comp_opt.ok().flatten().map(|r| r.matches).unwrap_or_default();
+    comp_entries: &[RawCompUpdateEntry],
+    detail_outcome_by_id: &HashMap<String, (bool, bool)>,
+) -> Vec<CompetitiveMatchUpdate> {
     let mut rr_trend = Vec::new();
-    let mut rr_by_match: HashMap<String, i32> = HashMap::new();
-
-    for entry in &comp_entries {
-        if entry.tier_after_update == 0 && entry.ranked_rating_earned == 0 {
+    for entry in comp_entries {
+        if entry.match_id.trim().is_empty() || entry.map_id.trim().is_empty() {
             continue;
         }
-        rr_by_match.insert(entry.match_id.to_lowercase(), entry.ranked_rating_earned);
+        if (entry.tier_before_update < 3 && entry.ranked_rating_earned == 0)
+            || (entry.tier_after_update < 3 && entry.ranked_rating_earned == 0)
+        {
+            continue;
+        }
+        let movement = entry.competitive_movement.trim();
+        let (won, is_draw) = if let Some(&(d_won, d_draw)) = detail_outcome_by_id.get(&entry.match_id.to_lowercase()) {
+            (d_won, d_draw)
+        } else if movement.eq_ignore_ascii_case("PROMOTED") {
+            (true, false)
+        } else if movement.eq_ignore_ascii_case("RANK_SHIELD")
+            || movement.eq_ignore_ascii_case("DEMOTED")
+        {
+            (false, false)
+        } else if entry.ranked_rating_earned > 0 {
+            (true, false)
+        } else if entry.ranked_rating_earned < 0 {
+            (false, false)
+        } else if entry.tier_after_update > entry.tier_before_update && entry.tier_before_update >= 3
+        {
+            (true, false)
+        } else if entry.tier_after_update < entry.tier_before_update
+            && entry.tier_before_update >= 3
+            && entry.tier_after_update >= 3
+        {
+            (false, false)
+        } else {
+            (false, true)
+        };
         let map_meta = cache.lookup_map_by_url_or_id(&entry.map_id);
-        let rank_meta = build_rank_info(cache, entry.tier_after_update, entry.ranked_rating_after_update);
+        let rank_meta =
+            build_rank_info(cache, entry.tier_after_update, entry.ranked_rating_after_update);
         rr_trend.push(CompetitiveMatchUpdate {
             match_id: entry.match_id.clone(),
             map_name: map_meta
@@ -922,8 +1511,212 @@ pub async fn fetch_career_snapshot(
             tier_color: rank_meta.color_hex,
             rr_after: entry.ranked_rating_after_update,
             rr_delta: entry.ranked_rating_earned,
-            won: entry.ranked_rating_earned > 0,
+            won,
+            is_draw,
         });
+    }
+    rr_trend
+}
+
+fn build_match_history_item(
+    detail: &MatchDetailSnapshot,
+    me: &ScoreboardPlayer,
+    rr_delta: Option<i32>,
+) -> MatchHistoryItem {
+    let is_draw = !detail.won
+        && !detail.queue_id.eq_ignore_ascii_case("deathmatch")
+        && detail.my_team_score == detail.enemy_team_score;
+    MatchHistoryItem {
+        match_id: detail.match_id.clone(),
+        map_name: detail.map_name.clone(),
+        map_splash: detail.map_splash.clone(),
+        queue_id: detail.queue_id.clone(),
+        start_time_epoch_secs: detail.start_time_epoch_secs,
+        duration_secs: detail.duration_secs,
+        my_team_rounds: detail.my_team_score,
+        enemy_team_rounds: detail.enemy_team_score,
+        won: detail.won,
+        is_draw,
+        my_agent_name: me.agent_name.clone(),
+        my_agent_icon: me.agent_icon.clone(),
+        my_kills: me.kills,
+        my_deaths: me.deaths,
+        my_assists: me.assists,
+        my_acs: me.acs,
+        my_hs_percent: me.hs_percent,
+        my_adr: me.adr,
+        kast_percent: me.kast_percent,
+        damage_delta_per_round: me.damage_delta_per_round,
+        party_size: me.party_group_size,
+        party_label: me.party_group_label.clone(),
+        rr_delta,
+    }
+}
+
+fn resolve_active_season_uuid(cache: &LocalCache) -> Option<String> {
+    let now_iso = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let mut acts: Vec<SeasonInfo> = cache.list_category("season").unwrap_or_default();
+    acts.sort_by(|a, b| b.start_time.cmp(&a.start_time));
+    acts.into_iter()
+        .find(|s| {
+            !s.start_time.is_empty()
+                && !s.end_time.is_empty()
+                && s.start_time <= now_iso
+                && s.end_time >= now_iso
+        })
+        .map(|s| s.uuid.to_lowercase())
+}
+
+fn select_best_battlepass_contract(
+    cache: &LocalCache,
+    contracts: Vec<RawContractEntry>,
+) -> ContractProgressSnapshot {
+    let bp_assets: HashMap<String, _> = cache
+        .lookup_battlepass_contracts()
+        .into_iter()
+        .map(|a| (a.uuid.to_lowercase(), a))
+        .collect();
+    let active_season_uuid = resolve_active_season_uuid(cache);
+
+    let best = if !bp_assets.is_empty() {
+        contracts
+            .iter()
+            .filter(|e| {
+                let id_l = e.contract_definition_id.trim().to_lowercase();
+                active_season_uuid.as_ref().is_some_and(|su| {
+                    bp_assets
+                        .get(&id_l)
+                        .is_some_and(|a| a.season_uuid.eq_ignore_ascii_case(su))
+                })
+            })
+            .max_by_key(|e| (e.progression_level_reached, e.progression_towards_next_level))
+            .cloned()
+            .or_else(|| {
+                contracts
+                    .iter()
+                    .filter(|e| {
+                        let id_l = e.contract_definition_id.trim().to_lowercase();
+                        bp_assets.contains_key(&id_l) && e.progression_level_reached < 50
+                    })
+                    .max_by_key(|e| {
+                        (
+                            e.progression_level_reached,
+                            e.progression_towards_next_level,
+                            e.contract_progression.total_earned,
+                        )
+                    })
+                    .cloned()
+            })
+            .or_else(|| {
+                contracts
+                    .iter()
+                    .filter(|e| bp_assets.contains_key(&e.contract_definition_id.trim().to_lowercase()))
+                    .max_by_key(|e| {
+                        (
+                            e.progression_level_reached,
+                            e.progression_towards_next_level,
+                            e.contract_progression.total_earned,
+                        )
+                    })
+                    .cloned()
+            })
+    } else {
+        None
+    }
+    .or_else(|| {
+        contracts
+            .iter()
+            .filter(|e| e.progression_level_reached < 50 && e.progression_towards_next_level > 0)
+            .max_by_key(|e| {
+                (
+                    e.progression_level_reached,
+                    e.progression_towards_next_level,
+                    e.contract_progression.total_earned,
+                )
+            })
+            .cloned()
+    })
+    .or_else(|| {
+        contracts.into_iter().max_by_key(|e| {
+            (
+                e.progression_level_reached,
+                e.progression_towards_next_level,
+                e.contract_progression.total_earned,
+            )
+        })
+    });
+
+    best.map(|chosen| {
+        let name = bp_assets
+            .get(&chosen.contract_definition_id.trim().to_lowercase())
+            .map(|a| a.display_name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Season Battlepass".to_string());
+        ContractProgressSnapshot {
+            active_contract_name: name,
+            current_level: chosen.progression_level_reached,
+            max_level: 50,
+            xp_in_level: chosen.progression_towards_next_level,
+            xp_required_for_next: 25_000,
+            total_xp: chosen.contract_progression.total_earned,
+        }
+    })
+    .unwrap_or_else(|| ContractProgressSnapshot {
+        active_contract_name: "Season Battlepass".to_string(),
+        current_level: 0,
+        max_level: 50,
+        xp_in_level: 0,
+        xp_required_for_next: 25_000,
+        total_xp: 0,
+    })
+}
+
+pub async fn fetch_career_snapshot(
+    http: &reqwest::Client,
+    limiter: &RateLimiter,
+    cache: &LocalCache,
+    session: &RiotSession,
+    headers: &HeaderMap,
+) -> Result<CareerSnapshot, MyValError> {
+    let comp_url = format!(
+        "{}/mmr/v1/players/{}/competitiveupdates?startIndex=0&endIndex=15&queue=competitive",
+        pd_base(&session.shard),
+        session.puuid
+    );
+    let contracts_url = format!(
+        "{}/contracts/v1/contracts/{}",
+        pd_base(&session.shard),
+        session.puuid
+    );
+
+    let (mmr_res, comp_res, contracts_res, recent_ids_res, penalties) = tokio::join!(
+        fetch_player_mmr_ext(http, limiter, cache, &session.shard, headers, &session.puuid, false, true),
+        limiter.request_json_opt::<RawCompUpdatesResp, _>(|| http.get(&comp_url).headers(headers.clone())),
+        limiter.request_json_opt::<RawContractsResp, _>(|| http.get(&contracts_url).headers(headers.clone())),
+        fetch_recent_match_ids_ext(http, limiter, cache, &session.shard, headers, &session.puuid, 10, false, true),
+        fetch_account_penalties(http, limiter, session, headers),
+    );
+
+    check_unauthorized_errs([
+        mmr_res.as_ref().err(),
+        comp_res.as_ref().err(),
+        contracts_res.as_ref().err(),
+        recent_ids_res.as_ref().err(),
+    ])?;
+
+    if mmr_res.is_err() && comp_res.is_err() && contracts_res.is_err() && recent_ids_res.is_err() {
+        return Err(mmr_res.unwrap_err());
+    }
+
+    let mmr_summary = mmr_res.unwrap_or_default();
+    let comp_entries = comp_res.ok().flatten().map(|r| r.matches).unwrap_or_default();
+    let recent_ids = recent_ids_res.unwrap_or_default();
+
+    let mut rr_by_match: HashMap<String, i32> = HashMap::new();
+    for entry in &comp_entries {
+        if !entry.match_id.trim().is_empty() && !entry.map_id.trim().is_empty() {
+            rr_by_match.insert(entry.match_id.to_lowercase(), entry.ranked_rating_earned);
+        }
     }
 
     let mut match_ids: Vec<String> = Vec::with_capacity(10);
@@ -939,6 +1732,9 @@ pub async fn fetch_career_snapshot(
         if match_ids.len() >= 10 {
             break;
         }
+        if entry.match_id.trim().is_empty() || entry.map_id.trim().is_empty() {
+            continue;
+        }
         if !match_ids.iter().any(|existing| existing.eq_ignore_ascii_case(&entry.match_id)) {
             match_ids.push(entry.match_id.clone());
         }
@@ -947,48 +1743,38 @@ pub async fn fetch_career_snapshot(
     let detail_tasks = match_ids.iter().map(|mid| {
         let hdr = headers.clone();
         let mid_str = mid.clone();
-        async move {
-            fetch_match_detail(http, limiter, cache, session, &hdr, &mid_str)
-                .await
-                .ok()
-        }
+        async move { fetch_match_detail(http, limiter, cache, session, &hdr, &mid_str).await }
     });
-    let details: Vec<Option<MatchDetailSnapshot>> = futures_util::future::join_all(detail_tasks).await;
+    let details_res: Vec<Result<MatchDetailSnapshot, MyValError>> =
+        futures_util::future::join_all(detail_tasks).await;
+    check_unauthorized_errs(details_res.iter().map(|r| r.as_ref().err()))?;
 
+    let mut detail_outcome_by_id: HashMap<String, (bool, bool)> = HashMap::new();
     let mut recent_matches = Vec::new();
-    for detail in details.into_iter().flatten() {
+    for detail in details_res.into_iter().flatten() {
+        let is_draw = !detail.won
+            && !detail.queue_id.eq_ignore_ascii_case("deathmatch")
+            && detail.my_team_score == detail.enemy_team_score;
+        detail_outcome_by_id.insert(detail.match_id.to_lowercase(), (detail.won, is_draw));
         if let Some(me) = detail.scoreboard.iter().find(|p| p.is_me) {
-            recent_matches.push(MatchHistoryItem {
-                match_id: detail.match_id.clone(),
-                map_name: detail.map_name.clone(),
-                map_splash: detail.map_splash.clone(),
-                queue_id: detail.queue_id.clone(),
-                start_time_epoch_secs: detail.start_time_epoch_secs,
-                duration_secs: detail.duration_secs,
-                my_team_rounds: detail.my_team_score,
-                enemy_team_rounds: detail.enemy_team_score,
-                won: detail.won,
-                my_agent_name: me.agent_name.clone(),
-                my_agent_icon: me.agent_icon.clone(),
-                my_kills: me.kills,
-                my_deaths: me.deaths,
-                my_assists: me.assists,
-                my_acs: me.acs,
-                my_hs_percent: me.hs_percent,
-                my_adr: me.adr,
-                rr_delta: rr_by_match.get(&detail.match_id.to_lowercase()).copied(),
-            });
+            recent_matches.push(build_match_history_item(
+                &detail,
+                me,
+                rr_by_match.get(&detail.match_id.to_lowercase()).copied(),
+            ));
         }
     }
 
+    let rr_trend = build_rr_trend(cache, &comp_entries, &detail_outcome_by_id);
     let agent_stats = compute_agent_stats_from_history(&recent_matches);
+    let map_stats = compute_map_stats_from_history(&recent_matches);
     let net_rr: i32 = rr_trend.iter().take(10).map(|u| u.rr_delta).sum();
     let wins_10 = rr_trend.iter().take(10).filter(|u| u.won).count();
-    let total_10 = rr_trend.iter().take(10).count().max(1);
-    let win_rate = ((wins_10 as f64 / total_10 as f64) * 1000.0).round() / 10.0;
+    let decisive_10 = rr_trend.iter().take(10).filter(|u| !u.is_draw).count().max(1);
+    let win_rate = ((wins_10 as f64 / decisive_10 as f64) * 1000.0).round() / 10.0;
 
     let streak_label = compute_streak_label(&rr_trend);
-    let contracts_parsed = contracts_opt.ok().flatten();
+    let contracts_parsed = contracts_res.ok().flatten();
     let missions: Vec<MissionProgress> = contracts_parsed
         .as_ref()
         .map(|c| {
@@ -1032,32 +1818,10 @@ pub async fn fetch_career_snapshot(
         })
         .unwrap_or_default();
 
-    let contract = contracts_parsed
-        .and_then(|c| {
-            c.contracts.into_iter().max_by_key(|e| {
-                (
-                    e.progression_level_reached,
-                    e.progression_towards_next_level,
-                    e.contract_progression.total_earned,
-                )
-            })
-        })
-        .map(|best| ContractProgressSnapshot {
-            active_contract_name: "Active Battlepass & Agent Gear".to_string(),
-            current_level: best.progression_level_reached,
-            max_level: 50,
-            xp_in_level: best.progression_towards_next_level,
-            xp_required_for_next: 25_000,
-            total_xp: best.contract_progression.total_earned,
-        })
-        .unwrap_or_else(|| ContractProgressSnapshot {
-            active_contract_name: "Season Battlepass".to_string(),
-            current_level: 0,
-            max_level: 50,
-            xp_in_level: 0,
-            xp_required_for_next: 25_000,
-            total_xp: 0,
-        });
+    let contract = select_best_battlepass_contract(
+        cache,
+        contracts_parsed.map(|c| c.contracts).unwrap_or_default(),
+    );
 
     let (current_act_name, current_act_end_label) = resolve_current_act_info(cache);
 
@@ -1075,6 +1839,8 @@ pub async fn fetch_career_snapshot(
         rr_trend,
         recent_matches,
         agent_stats,
+        map_stats,
+        act_history: mmr_summary.act_history,
         contract,
         penalties,
         missions,
@@ -1087,13 +1853,78 @@ fn compute_streak_label(updates: &[CompetitiveMatchUpdate]) -> String {
     let Some(first) = updates.first() else {
         return "EVEN".to_string();
     };
+    if first.is_draw {
+        return "DRAW".to_string();
+    }
     let target = first.won;
-    let count = updates.iter().take_while(|u| u.won == target).count();
+    let count = updates
+        .iter()
+        .take_while(|u| !u.is_draw && u.won == target)
+        .count();
     if target {
         format!("{count}W STREAK")
     } else {
         format!("{count}L STREAK")
     }
+}
+
+pub fn compute_map_stats_from_history(matches: &[MatchHistoryItem]) -> Vec<MapPerformanceStat> {
+    let mut grouped: HashMap<String, (Option<String>, u32, u32, u32, i32, i32, i32, f64)> =
+        HashMap::new();
+    for m in matches {
+        if m.map_name.trim().is_empty() {
+            continue;
+        }
+        let e = grouped.entry(m.map_name.clone()).or_insert((
+            m.map_splash.clone(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0.0,
+        ));
+        e.1 += 1;
+        if m.won {
+            e.2 += 1;
+        } else if !m.is_draw {
+            e.3 += 1;
+        }
+        e.4 += m.my_acs;
+        e.5 += m.my_kills;
+        e.6 += m.my_deaths;
+        e.7 += m.kast_percent;
+    }
+    let mut stats: Vec<MapPerformanceStat> = grouped
+        .into_iter()
+        .map(
+            |(name, (splash, count, wins, losses, sum_acs, sum_k, sum_d, sum_kast))| {
+                let c = count.max(1) as f64;
+                let decisive = (wins + losses).max(1) as f64;
+                MapPerformanceStat {
+                    map_name: name,
+                    map_splash: splash,
+                    matches_played: count,
+                    wins,
+                    win_rate_percent: ((wins as f64 / decisive) * 1000.0).round() / 10.0,
+                    avg_acs: ((sum_acs as f64 / c) * 10.0).round() / 10.0,
+                    kd_ratio: ((sum_k as f64 / sum_d.max(1) as f64) * 100.0).round() / 100.0,
+                    kast_percent: ((sum_kast / c) * 10.0).round() / 10.0,
+                }
+            },
+        )
+        .collect();
+    stats.sort_by(|a, b| {
+        b.matches_played
+            .cmp(&a.matches_played)
+            .then_with(|| {
+                b.win_rate_percent
+                    .partial_cmp(&a.win_rate_percent)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    stats
 }
 
 pub fn compute_agent_stats_from_history(matches: &[MatchHistoryItem]) -> Vec<AgentPerformanceStat> {
@@ -1175,6 +2006,31 @@ pub async fn fetch_player_profile_on_shard(
     shard_override: Option<&str>,
     force_refresh: bool,
 ) -> Result<PlayerProfileSnapshot, MyValError> {
+    fetch_player_profile_on_shard_ext(
+        http,
+        limiter,
+        cache,
+        session,
+        headers,
+        target_puuid,
+        shard_override,
+        force_refresh,
+        true,
+    )
+    .await
+}
+
+pub async fn fetch_player_profile_on_shard_ext(
+    http: &reqwest::Client,
+    limiter: &RateLimiter,
+    cache: &LocalCache,
+    session: &RiotSession,
+    headers: &HeaderMap,
+    target_puuid: &str,
+    shard_override: Option<&str>,
+    force_refresh: bool,
+    cache_result: bool,
+) -> Result<PlayerProfileSnapshot, MyValError> {
     let target = target_puuid.trim();
     if target.is_empty() {
         return Err(MyValError::InvalidInput("Player PUUID cannot be empty".to_string()));
@@ -1191,17 +2047,32 @@ pub async fn fetch_player_profile_on_shard(
         .unwrap_or(session.shard.as_str());
 
     let comp_url = format!(
-        "{}/mmr/v1/players/{target}/competitiveupdates?startIndex=0&endIndex=10&queue=competitive",
+        "{}/mmr/v1/players/{target}/competitiveupdates?startIndex=0&endIndex=15&queue=competitive",
         pd_base(active_shard)
     );
     let puuid_vec = vec![target.to_string()];
 
-    let (mut names, mmr_summary, comp_opt, recent_ids) = tokio::join!(
+    let (mut names, mmr_res, comp_res, recent_ids_res) = tokio::join!(
         fetch_names_batched(http, limiter, cache, active_shard, headers, &puuid_vec),
-        fetch_player_mmr(http, limiter, cache, active_shard, headers, target),
+        fetch_player_mmr_ext(http, limiter, cache, active_shard, headers, target, force_refresh, cache_result),
         limiter.request_json_opt::<RawCompUpdatesResp, _>(|| http.get(&comp_url).headers(headers.clone())),
-        fetch_recent_match_ids(http, limiter, cache, active_shard, headers, target, 8),
+        fetch_recent_match_ids_ext(http, limiter, cache, active_shard, headers, target, 10, force_refresh, cache_result),
     );
+
+    check_unauthorized_errs([
+        mmr_res.as_ref().err(),
+        comp_res.as_ref().err(),
+        recent_ids_res.as_ref().err(),
+    ])?;
+
+    if mmr_res.is_err() && comp_res.is_err() && recent_ids_res.is_err() {
+        return Err(mmr_res.unwrap_err());
+    }
+
+    let mmr_summary = mmr_res.unwrap_or_default();
+    let comp_entries = comp_res.ok().flatten().map(|r| r.matches).unwrap_or_default();
+    let recent_ids = recent_ids_res.unwrap_or_default();
+
     if target.eq_ignore_ascii_case(&session.puuid) && !session.game_name.trim().is_empty() {
         names
             .entry(session.puuid.to_lowercase())
@@ -1221,43 +2092,30 @@ pub async fn fetch_player_profile_on_shard(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Valorant Player".to_string());
 
-    let comp_entries = comp_opt.ok().flatten().map(|r| r.matches).unwrap_or_default();
-    let mut rr_trend = Vec::new();
     let mut rr_by_match: HashMap<String, i32> = HashMap::new();
     for entry in &comp_entries {
-        if entry.tier_after_update == 0 && entry.ranked_rating_earned == 0 {
-            continue;
+        if !entry.match_id.trim().is_empty() && !entry.map_id.trim().is_empty() {
+            rr_by_match.insert(entry.match_id.to_lowercase(), entry.ranked_rating_earned);
         }
-        rr_by_match.insert(entry.match_id.to_lowercase(), entry.ranked_rating_earned);
-        let map_meta = cache.lookup_map_by_url_or_id(&entry.map_id);
-        let rank_meta = build_rank_info(cache, entry.tier_after_update, entry.ranked_rating_after_update);
-        rr_trend.push(CompetitiveMatchUpdate {
-            match_id: entry.match_id.clone(),
-            map_name: map_meta
-                .as_ref()
-                .map(|m| m.display_name.clone())
-                .unwrap_or_else(|| "Competitive".to_string()),
-            map_splash: map_meta.and_then(|m| m.list_view_icon.or(m.splash)),
-            start_time_epoch_secs: entry.match_start_time / 1000,
-            tier_after: entry.tier_after_update,
-            tier_name: rank_meta.tier_name,
-            tier_color: rank_meta.color_hex,
-            rr_after: entry.ranked_rating_after_update,
-            rr_delta: entry.ranked_rating_earned,
-            won: entry.ranked_rating_earned > 0,
-        });
     }
 
-    let mut match_ids: Vec<String> = comp_entries
-        .iter()
-        .take(6)
-        .map(|m| m.match_id.clone())
-        .collect();
-    if match_ids.len() < 6 {
+    let mut match_ids: Vec<String> = Vec::with_capacity(8);
+    for entry in &comp_entries {
+        if match_ids.len() >= 8 {
+            break;
+        }
+        if entry.match_id.trim().is_empty() || entry.map_id.trim().is_empty() {
+            continue;
+        }
+        if !match_ids.iter().any(|existing| existing.eq_ignore_ascii_case(&entry.match_id)) {
+            match_ids.push(entry.match_id.clone());
+        }
+    }
+    if match_ids.len() < 8 {
         for id in recent_ids {
             if !match_ids.iter().any(|existing| existing.eq_ignore_ascii_case(&id)) {
                 match_ids.push(id);
-                if match_ids.len() >= 6 {
+                if match_ids.len() >= 8 {
                     break;
                 }
             }
@@ -1270,44 +2128,40 @@ pub async fn fetch_player_profile_on_shard(
         async move {
             fetch_match_detail_on_shard(http, limiter, cache, active_shard, &hdr, target, &mid_str)
                 .await
-                .ok()
         }
     });
-    let details: Vec<Option<MatchDetailSnapshot>> = futures_util::future::join_all(detail_tasks).await;
+    let details_res: Vec<Result<MatchDetailSnapshot, MyValError>> =
+        futures_util::future::join_all(detail_tasks).await;
+    check_unauthorized_errs(details_res.iter().map(|r| r.as_ref().err()))?;
 
+    let mut detail_outcome_by_id: HashMap<String, (bool, bool)> = HashMap::new();
     let mut recent_matches = Vec::new();
-    for detail in details.into_iter().flatten() {
+    for detail in details_res.into_iter().flatten() {
+        let is_draw = !detail.won
+            && !detail.queue_id.eq_ignore_ascii_case("deathmatch")
+            && detail.my_team_score == detail.enemy_team_score;
+        detail_outcome_by_id.insert(detail.match_id.to_lowercase(), (detail.won, is_draw));
         if let Some(me) = detail
             .scoreboard
             .iter()
             .find(|p| p.puuid.eq_ignore_ascii_case(target))
         {
-            recent_matches.push(MatchHistoryItem {
-                match_id: detail.match_id.clone(),
-                map_name: detail.map_name.clone(),
-                map_splash: detail.map_splash.clone(),
-                queue_id: detail.queue_id.clone(),
-                start_time_epoch_secs: detail.start_time_epoch_secs,
-                duration_secs: detail.duration_secs,
-                my_team_rounds: detail.my_team_score,
-                enemy_team_rounds: detail.enemy_team_score,
-                won: detail.won,
-                my_agent_name: me.agent_name.clone(),
-                my_agent_icon: me.agent_icon.clone(),
-                my_kills: me.kills,
-                my_deaths: me.deaths,
-                my_assists: me.assists,
-                my_acs: me.acs,
-                my_hs_percent: me.hs_percent,
-                my_adr: me.adr,
-                rr_delta: rr_by_match.get(&detail.match_id.to_lowercase()).copied(),
-            });
+            recent_matches.push(build_match_history_item(
+                &detail,
+                me,
+                rr_by_match.get(&detail.match_id.to_lowercase()).copied(),
+            ));
         }
     }
 
+    let rr_trend = build_rr_trend(cache, &comp_entries, &detail_outcome_by_id);
+
     let matches_analyzed = recent_matches.len() as u32;
     let wins = recent_matches.iter().filter(|m| m.won).count() as u32;
-    let losses = matches_analyzed.saturating_sub(wins);
+    let losses = recent_matches
+        .iter()
+        .filter(|m| !m.won && !m.is_draw)
+        .count() as u32;
     let total_kills: i32 = recent_matches.iter().map(|m| m.my_kills).sum();
     let total_deaths: i32 = recent_matches.iter().map(|m| m.my_deaths).sum();
     let total_assists: i32 = recent_matches.iter().map(|m| m.my_assists).sum();
@@ -1316,6 +2170,7 @@ pub async fn fetch_player_profile_on_shard(
     let total_hs: f64 = recent_matches.iter().map(|m| m.my_hs_percent).sum();
 
     let denom = matches_analyzed.max(1) as f64;
+    let decisive_denom = (wins + losses).max(1) as f64;
     let kd_ratio = if matches_analyzed > 0 {
         ((total_kills as f64 / total_deaths.max(1) as f64) * 100.0).round() / 100.0
     } else {
@@ -1351,16 +2206,18 @@ pub async fn fetch_player_profile_on_shard(
     } else {
         0.0
     };
-    let win_rate_percent = if matches_analyzed > 0 {
-        ((wins as f64 / denom) * 1000.0).round() / 10.0
+    let win_rate_percent = if wins + losses > 0 {
+        ((wins as f64 / decisive_denom) * 1000.0).round() / 10.0
     } else if !rr_trend.is_empty() {
         let w = rr_trend.iter().filter(|u| u.won).count() as f64;
-        ((w / rr_trend.len() as f64) * 1000.0).round() / 10.0
+        let dec = rr_trend.iter().filter(|u| !u.is_draw).count().max(1) as f64;
+        ((w / dec) * 1000.0).round() / 10.0
     } else {
         0.0
     };
 
     let agent_stats = compute_agent_stats_from_history(&recent_matches);
+    let map_stats = compute_map_stats_from_history(&recent_matches);
     let net_rr_last_10: i32 = rr_trend.iter().take(10).map(|u| u.rr_delta).sum();
     let current_streak_label = compute_streak_label(&rr_trend);
 
@@ -1402,10 +2259,14 @@ pub async fn fetch_player_profile_on_shard(
         current_streak_label,
         rr_trend,
         agent_stats,
+        map_stats,
+        act_history: mmr_summary.act_history,
         recent_matches,
     };
 
-    let _ = cache.put_cached_player_profile(target, &profile);
+    if cache_result {
+        let _ = cache.put_cached_player_profile(target, &profile);
+    }
     Ok(profile)
 }
 
@@ -1554,6 +2415,17 @@ pub async fn resolve_riot_id_to_puuid(
                 }
             } else if status == 404 {
                 rso_not_found = true;
+            } else if status == 401 {
+                return Err(MyValError::Unauthorized(
+                    "Riot access token expired during Riot ID lookup".to_string(),
+                ));
+            } else {
+                let err_body = resp.text().await.unwrap_or_default();
+                if crate::rate_limit::is_unauthorized_riot_error(status, &err_body) {
+                    return Err(MyValError::Unauthorized(format!(
+                        "Riot session invalid ({status})"
+                    )));
+                }
             }
         }
     }
@@ -1695,7 +2567,8 @@ pub async fn lookup_player_profile_by_riot_id(
         .shard_hint
         .as_deref()
         .unwrap_or(session.shard.as_str());
-    let mut profile = fetch_player_profile_on_shard(
+    let mut winning_shard = initial_shard.to_string();
+    let mut profile = fetch_player_profile_on_shard_ext(
         http,
         limiter,
         cache,
@@ -1703,6 +2576,7 @@ pub async fn lookup_player_profile_by_riot_id(
         headers,
         &resolved.puuid,
         Some(initial_shard),
+        false,
         false,
     )
     .await?;
@@ -1717,7 +2591,7 @@ pub async fn lookup_player_profile_by_riot_id(
             if alt_shard.eq_ignore_ascii_case(initial_shard) {
                 continue;
             }
-            if let Ok(alt_profile) = fetch_player_profile_on_shard(
+            match fetch_player_profile_on_shard_ext(
                 http,
                 limiter,
                 cache,
@@ -1726,28 +2600,53 @@ pub async fn lookup_player_profile_by_riot_id(
                 &resolved.puuid,
                 Some(alt_shard),
                 true,
+                false,
             )
             .await
             {
-                if alt_profile.current_rank.tier > 0
-                    || !alt_profile.recent_matches.is_empty()
-                    || !alt_profile.rr_trend.is_empty()
+                Err(e) if e.is_unauthorized() => return Err(e),
+                Ok(alt_profile)
+                    if alt_profile.current_rank.tier > 0
+                        || !alt_profile.recent_matches.is_empty()
+                        || !alt_profile.rr_trend.is_empty() =>
                 {
                     let _ = cache.set_meta(
                         &format!("player_shard_{}", resolved.puuid.to_lowercase()),
                         alt_shard,
                     );
+                    winning_shard = alt_shard.to_string();
                     profile = alt_profile;
                     break;
                 }
+                _ => {}
             }
         }
     }
 
     if profile.display_name == "Valorant Player" || profile.display_name.trim().is_empty() {
         profile.display_name = format!("{}#{}", resolved.game_name, resolved.tag_line);
+    }
+    if resolved.shard_hint.is_some()
+        || profile.current_rank.tier > 0
+        || !profile.recent_matches.is_empty()
+        || !profile.rr_trend.is_empty()
+    {
+        let _ = cache.set_meta(
+            &format!("player_shard_{}", resolved.puuid.to_lowercase()),
+            &winning_shard,
+        );
         let _ = cache.put_cached_player_profile(&resolved.puuid, &profile);
     }
 
     Ok(profile)
+}
+
+#[cfg(test)]
+pub(crate) fn parse_match_detail_json_for_test(
+    cache: &LocalCache,
+    my_puuid: &str,
+    raw_json: &str,
+) -> MatchDetailSnapshot {
+    let raw: RawMatchDetailResp = serde_json::from_str(raw_json).expect("valid match detail JSON");
+    parse_match_detail(cache, my_puuid, &HashMap::new(), raw)
 }

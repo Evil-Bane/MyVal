@@ -3,7 +3,7 @@ use tokio::sync::RwLock;
 
 use crate::auth::{
     build_riot_headers, build_riot_login_url, complete_auth_from_redirect_url,
-    refresh_session_from_cookie,
+    refresh_session_from_cookie, refresh_session_from_cookie_bundle,
 };
 use crate::cache::{CachedLiveMatchGuns, LocalCache};
 use crate::career::{
@@ -27,7 +27,7 @@ use crate::loadout::{
     randomize_raw_loadout, sync_or_persist_loadout, RawPlayerLoadout,
 };
 use crate::models::assets::{Agent, AssetSummary, MapInfo, PlayerCard, PlayerTitle, Skin, Spray, Weapon};
-use crate::models::auth::RiotSession;
+use crate::models::auth::{RefreshedSessionBundle, RiotSession};
 use crate::models::career::{
     CareerSnapshot, KnownPlayerSummary, MatchDetailSnapshot, PlayerProfileSnapshot,
 };
@@ -47,6 +47,7 @@ pub struct MyValEngineCore {
     last_party_snapshot: RwLock<Option<PartySnapshot>>,
     last_pregame_snapshot: RwLock<Option<PreGameSnapshot>>,
     pregame_first_seen: RwLock<Option<(String, std::time::Instant)>>,
+    last_coregame_context: RwLock<Option<(String, Vec<String>)>>,
 }
 
 impl MyValEngineCore {
@@ -65,6 +66,7 @@ impl MyValEngineCore {
             last_party_snapshot: RwLock::new(None),
             last_pregame_snapshot: RwLock::new(None),
             pregame_first_seen: RwLock::new(None),
+            last_coregame_context: RwLock::new(None),
         })
     }
 
@@ -112,6 +114,7 @@ impl MyValEngineCore {
             *self.active_raw_loadout.write().await = None;
             *self.last_party_snapshot.write().await = None;
             *self.last_pregame_snapshot.write().await = None;
+            *self.last_coregame_context.write().await = None;
             self.clear_pregame_seen().await;
         }
         *self.session.write().await = Some(s);
@@ -133,6 +136,47 @@ impl MyValEngineCore {
         let s = refresh_session_from_cookie(&self.http, cookie_header).await?;
         self.set_active_session(s.clone()).await;
         Ok(s)
+    }
+
+    pub async fn refresh_session_with_cookies(
+        &self,
+        cookie_header: &str,
+        user_agent: Option<&str>,
+    ) -> Result<RefreshedSessionBundle, MyValError> {
+        let fallback_pair = self
+            .session
+            .read()
+            .await
+            .as_ref()
+            .map(|s| (s.region.clone(), s.shard.clone()));
+        let fallback_ref = fallback_pair
+            .as_ref()
+            .map(|(r, sh)| (r.as_str(), sh.as_str()));
+        let bundle = refresh_session_from_cookie_bundle(
+            &self.http,
+            cookie_header,
+            user_agent,
+            fallback_ref,
+        )
+        .await?;
+        self.set_active_session(bundle.session.clone()).await;
+        Ok(bundle)
+    }
+
+    pub async fn refresh_session_stateless(
+        &self,
+        cookie_header: &str,
+        user_agent: Option<&str>,
+        fallback_region: Option<String>,
+        fallback_shard: Option<String>,
+    ) -> Result<RefreshedSessionBundle, MyValError> {
+        let fallback_pair = fallback_region.and_then(|r| {
+            fallback_shard.map(|s| (r, s))
+        });
+        let fallback_ref = fallback_pair
+            .as_ref()
+            .map(|(r, sh)| (r.as_str(), sh.as_str()));
+        refresh_session_from_cookie_bundle(&self.http, cookie_header, user_agent, fallback_ref).await
     }
 
     pub async fn restore_session_json(&self, session_json: &str) -> Result<RiotSession, MyValError> {
@@ -158,6 +202,7 @@ impl MyValEngineCore {
         *self.active_raw_loadout.write().await = None;
         *self.last_party_snapshot.write().await = None;
         *self.last_pregame_snapshot.write().await = None;
+        *self.last_coregame_context.write().await = None;
         self.clear_pregame_seen().await;
     }
 
@@ -300,7 +345,15 @@ impl MyValEngineCore {
         );
         match raw_res {
             Ok(raw) => {
-                let wallet = wallet_res.unwrap_or_default();
+                let wallet = match wallet_res {
+                    Ok(w) => w,
+                    Err(e) if e.is_unauthorized() => return Err(e),
+                    Err(_) => self
+                        .cache
+                        .get_cached_storefront(&session.puuid)?
+                        .map(|c| c.wallet)
+                        .unwrap_or_default(),
+                };
                 let snap = enrich_storefront(&self.cache, &raw, wallet);
                 self.cache.put_cached_storefront(&session.puuid, &snap)?;
                 Ok(snap)
@@ -491,6 +544,16 @@ impl MyValEngineCore {
     }
 
     async fn ensure_collection_entitlements_cached(&self, puuid: &str) {
+        let synced_recently = self
+            .cache
+            .get_meta(&format!("entitlements_synced_{}", puuid.trim().to_lowercase()))
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<i64>().ok())
+            .is_some_and(|ts| LocalCache::now_secs() - ts < 6 * 3600);
+        if synced_recently {
+            return;
+        }
         if self.cache.get_owned_skin_uuids(puuid).is_empty()
             || self.cache.get_owned_skin_level_uuids(puuid).is_empty()
             || self.cache.get_owned_chroma_uuids(puuid).is_empty()
@@ -963,17 +1026,49 @@ impl MyValEngineCore {
     pub async fn poll_live_state(&self) -> Result<LiveState, MyValError> {
         let session = self.require_session().await?;
         let state = poll_live_state(&self.http, &self.limiter, &self.cache, &session).await?;
+        let prev_cg = self.last_coregame_context.read().await.clone();
         match &state {
             LiveState::InParty(snap) => {
+                if let Some((_, prev_puuids)) = prev_cg {
+                    self.cache.invalidate_mmr_and_history_for_players(&prev_puuids);
+                }
+                *self.last_coregame_context.write().await = None;
                 *self.last_party_snapshot.write().await = Some(snap.clone());
                 *self.last_pregame_snapshot.write().await = None;
             }
             LiveState::PreGame(snap) => {
+                if let Some((prev_id, prev_puuids)) = prev_cg {
+                    if !prev_id.eq_ignore_ascii_case(&snap.match_id) {
+                        self.cache.invalidate_mmr_and_history_for_players(&prev_puuids);
+                    }
+                }
+                *self.last_coregame_context.write().await = None;
                 *self.last_party_snapshot.write().await = None;
                 *self.last_pregame_snapshot.write().await = Some(snap.clone());
                 self.record_pregame_seen(&snap.match_id).await;
             }
-            LiveState::CoreGame(_) | LiveState::Idle { .. } => {
+            LiveState::CoreGame(snap) => {
+                if let Some((prev_id, prev_puuids)) = prev_cg {
+                    if !prev_id.eq_ignore_ascii_case(&snap.match_id) {
+                        self.cache.invalidate_mmr_and_history_for_players(&prev_puuids);
+                    }
+                }
+                let participants: Vec<String> = snap
+                    .my_team
+                    .iter()
+                    .chain(snap.enemy_team.iter())
+                    .map(|p| p.puuid.clone())
+                    .collect();
+                *self.last_coregame_context.write().await =
+                    Some((snap.match_id.clone(), participants));
+                *self.last_party_snapshot.write().await = None;
+                *self.last_pregame_snapshot.write().await = None;
+            }
+            LiveState::Idle { .. } => {
+                if let Some((_, prev_puuids)) = prev_cg {
+                    self.cache.invalidate_mmr_and_history_for_players(&prev_puuids);
+                }
+                *self.last_coregame_context.write().await = None;
                 *self.last_party_snapshot.write().await = None;
                 *self.last_pregame_snapshot.write().await = None;
             }

@@ -261,9 +261,23 @@ pub async fn put_raw_loadout(
             pd_base(&session.shard),
             session.puuid
         );
+        // Upgrade pre-v3 saved presets cleanly so legacy sprays transfer into ActiveExpressions instead of wiping slots.
+        let expressions_v3 = if raw.api_version == 0 && raw.active_expressions.is_empty() && !raw.sprays.is_empty() {
+            raw.sprays
+                .iter()
+                .filter(|s| !s.spray_id.trim().is_empty())
+                .map(|s| RawLoadoutExpression {
+                    type_id: ITEM_TYPE_SPRAY.to_string(),
+                    asset_id: s.spray_id.clone(),
+                    extra: HashMap::new(),
+                })
+                .collect()
+        } else {
+            raw.active_expressions.clone()
+        };
         let body_v3 = RawLoadoutPutBodyV3 {
             guns: raw.guns.clone(),
-            active_expressions: raw.active_expressions.clone(),
+            active_expressions: expressions_v3,
             dynamic_options: raw
                 .dynamic_options
                 .clone()
@@ -307,13 +321,19 @@ pub async fn put_raw_loadout(
 }
 
 pub fn save_cached_loadout(cache: &LocalCache, puuid: &str, raw: &RawPlayerLoadout) {
+    let key = puuid.trim().to_lowercase();
     if let Ok(json) = serde_json::to_string(raw) {
-        let _ = cache.set_meta(&format!("active_loadout_{puuid}"), &json);
+        let _ = cache.set_meta(&format!("active_loadout_{key}"), &json);
     }
 }
 
 pub fn load_cached_loadout(cache: &LocalCache, puuid: &str) -> Option<RawPlayerLoadout> {
-    let json = cache.get_meta(&format!("active_loadout_{puuid}")).ok()??;
+    let key = puuid.trim().to_lowercase();
+    let json = cache
+        .get_meta(&format!("active_loadout_{key}"))
+        .ok()
+        .flatten()
+        .or_else(|| cache.get_meta(&format!("active_loadout_{puuid}")).ok().flatten())?;
     let parsed: RawPlayerLoadout = serde_json::from_str(&json).ok()?;
     if parsed.guns.is_empty() {
         return None;
@@ -847,6 +867,11 @@ pub fn apply_skin_to_raw_loadout(
         )));
     }
 
+    let existing_slot = raw
+        .guns
+        .iter()
+        .find(|g| g.id.eq_ignore_ascii_case(weapon_uuid));
+
     let requested_level = desired_level_uuid
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -862,8 +887,12 @@ pub fn apply_skin_to_raw_loadout(
                     skin.display_name
                 ))
             })?;
+        let already_equipped_level = existing_slot
+            .map(|g| g.skin_level_id.eq_ignore_ascii_case(&lvl.uuid))
+            .unwrap_or(false);
         if idx > 0
             && !is_standard
+            && !already_equipped_level
             && !owned_level_uuids.is_empty()
             && !owned_level_uuids.contains(&lvl.uuid.to_lowercase())
         {
@@ -872,6 +901,17 @@ pub fn apply_skin_to_raw_loadout(
             ));
         }
         lvl.uuid.clone()
+    } else if let Some(slot) = existing_slot.filter(|g| g.skin_id.eq_ignore_ascii_case(&skin.uuid)) {
+        if !slot.skin_level_id.trim().is_empty()
+            && skin
+                .levels
+                .iter()
+                .any(|l| l.uuid.eq_ignore_ascii_case(&slot.skin_level_id))
+        {
+            slot.skin_level_id.clone()
+        } else {
+            resolve_best_owned_level_uuid(&skin, owned_level_uuids)
+        }
     } else {
         resolve_best_owned_level_uuid(&skin, owned_level_uuids)
     };
@@ -879,10 +919,6 @@ pub fn apply_skin_to_raw_loadout(
     let requested_chroma = desired_chroma_uuid
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let existing_slot = raw
-        .guns
-        .iter()
-        .find(|g| g.id.eq_ignore_ascii_case(weapon_uuid));
 
     let chosen_chroma_uuid = if let Some(req) = requested_chroma {
         let (idx, chroma) = skin
@@ -1341,6 +1377,10 @@ pub async fn fetch_collection_summary(
     let (summary, owned_skin_uuids) =
         compute_collection_summary_from_levels(cache, &level_ids, &price_by_level, current_store)?;
     let _ = cache.put_owned_skin_uuids(&session.puuid, &owned_skin_uuids);
+    let _ = cache.set_meta(
+        &format!("entitlements_synced_{}", session.puuid.to_lowercase()),
+        &LocalCache::now_secs().to_string(),
+    );
     Ok(summary)
 }
 

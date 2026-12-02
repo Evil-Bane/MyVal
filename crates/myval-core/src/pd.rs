@@ -19,6 +19,7 @@ use crate::cache::{
 use crate::error::MyValError;
 use crate::models::assets::SeasonInfo;
 use crate::models::auth::RiotSession;
+use crate::models::career::ActRankHistoryItem;
 use crate::models::mmr::{PlayerMmrSummary, RankInfo};
 use crate::models::store::{
     AccessoryOffer, BundleItem, DailyOffer, FeaturedBundle, NightMarketOffer, NightMarketSection,
@@ -165,6 +166,7 @@ pub struct RawWalletResponse {
 #[serde(default, rename_all = "PascalCase")]
 pub struct RawMmrResponse {
     pub latest_competitive_update: Option<RawCompetitiveUpdate>,
+    #[serde(deserialize_with = "null_to_default")]
     pub queue_skills: HashMap<String, RawQueueSkill>,
 }
 
@@ -173,12 +175,18 @@ pub struct RawMmrResponse {
 pub struct RawCompetitiveUpdate {
     #[serde(rename = "MatchID", deserialize_with = "null_to_default")]
     pub match_id: String,
+    #[serde(rename = "MapID")]
+    pub map_id: Option<String>,
+    #[serde(rename = "SeasonID", deserialize_with = "null_to_default")]
+    pub season_id: String,
     pub tier_after_update: i32,
     pub tier_before_update: i32,
     pub ranked_rating_after_update: i32,
     pub ranked_rating_before_update: i32,
     pub ranked_rating_earned: i32,
     pub ranked_rating_performance_bonus: i32,
+    #[serde(deserialize_with = "null_to_default")]
+    pub competitive_movement: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -210,6 +218,7 @@ pub struct RawSeasonInfo {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct RawMatchHistoryResponse {
+    #[serde(deserialize_with = "null_to_default")]
     pub history: Vec<RawMatchHistoryEntry>,
 }
 
@@ -364,17 +373,24 @@ pub fn resolve_current_act_info(cache: &LocalCache) -> (String, String) {
 }
 
 pub fn summarize_mmr(cache: &LocalCache, puuid: &str, raw: &RawMmrResponse) -> PlayerMmrSummary {
-    let latest_tier = raw
+    let upd_tier = raw
         .latest_competitive_update
         .as_ref()
         .map(|u| u.tier_after_update)
         .unwrap_or(0);
-    let latest_rr = raw
+    let upd_rr = raw
         .latest_competitive_update
         .as_ref()
         .map(|u| u.ranked_rating_after_update)
         .unwrap_or(0);
+    let upd_season = raw
+        .latest_competitive_update
+        .as_ref()
+        .map(|u| u.season_id.trim())
+        .unwrap_or("");
 
+    let mut latest_tier = upd_tier;
+    let mut latest_rr = upd_rr;
     let mut peak_tier = if latest_tier >= 3 { latest_tier } else { 0 };
     let mut prev_tier = 0;
     let mut peak_rank_act_name = String::new();
@@ -382,26 +398,6 @@ pub fn summarize_mmr(cache: &LocalCache, puuid: &str, raw: &RawMmrResponse) -> P
 
     if let Some(comp) = raw.queue_skills.get("competitive") {
         if let Some(seasons) = &comp.seasonal_info_by_season_id {
-            for info in seasons.values() {
-                if info.competitive_tier >= 3 && info.competitive_tier > peak_tier {
-                    peak_tier = info.competitive_tier;
-                }
-                if let Some(wins) = &info.wins_by_tier {
-                    for (t_str, count) in wins {
-                        if *count > 0 {
-                            if let Ok(t) = t_str.parse::<i32>() {
-                                if t >= 3 && t > peak_tier {
-                                    peak_tier = t;
-                                }
-                            }
-                        }
-                    }
-                }
-                if info.leaderboard_rank > 0 {
-                    leaderboard_rank = Some(info.leaderboard_rank);
-                }
-            }
-
             let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
             let mut cached_acts: Vec<SeasonInfo> = cache
                 .list_category::<SeasonInfo>("season")
@@ -421,15 +417,64 @@ pub fn summarize_mmr(cache: &LocalCache, puuid: &str, raw: &RawMmrResponse) -> P
                 })
                 .map(|s| s.uuid.to_lowercase());
 
+            let lookup_season = |act_uuid: &str| -> Option<&RawSeasonInfo> {
+                seasons.get(act_uuid).or_else(|| {
+                    seasons
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(act_uuid))
+                        .map(|(_, v)| v)
+                })
+            };
+
+            if let Some(ref cur_uuid) = current_act_uuid {
+                if let Some(cur_info) = lookup_season(cur_uuid) {
+                    if cur_info.leaderboard_rank > 0 {
+                        leaderboard_rank = Some(cur_info.leaderboard_rank);
+                    }
+                    // If LatestCompetitiveUpdate is absent OR belongs to a previous Act after Act reset,
+                    // prefer current Act's authoritative SeasonalInfo instead of stale previous-Act rank.
+                    let update_is_from_other_act =
+                        !upd_season.is_empty() && !upd_season.eq_ignore_ascii_case(cur_uuid);
+                    if raw.latest_competitive_update.is_none() || update_is_from_other_act {
+                        latest_tier = if cur_info.competitive_tier >= 3 {
+                            cur_info.competitive_tier
+                        } else {
+                            0
+                        };
+                        latest_rr = if cur_info.competitive_tier >= 3 {
+                            cur_info.ranked_rating
+                        } else {
+                            0
+                        };
+                    }
+                }
+            } else if let Some(first_act) = cached_acts.iter().find_map(|a| lookup_season(&a.uuid)) {
+                if first_act.leaderboard_rank > 0 {
+                    leaderboard_rank = Some(first_act.leaderboard_rank);
+                }
+            }
+
+            peak_tier = if latest_tier >= 3 { latest_tier } else { 0 };
+            for info in seasons.values() {
+                if info.competitive_tier >= 3 && info.competitive_tier > peak_tier {
+                    peak_tier = info.competitive_tier;
+                }
+                if let Some(wins) = &info.wins_by_tier {
+                    for (t_str, count) in wins {
+                        if *count > 0 {
+                            if let Ok(t) = t_str.parse::<i32>() {
+                                if t >= 3 && t > peak_tier {
+                                    peak_tier = t;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if peak_tier >= 3 {
                 for act in &cached_acts {
-                    let info_opt = seasons.get(&act.uuid).or_else(|| {
-                        seasons
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case(&act.uuid))
-                            .map(|(_, v)| v)
-                    });
-                    if let Some(info) = info_opt {
+                    if let Some(info) = lookup_season(&act.uuid) {
                         if season_best_tier(info) == peak_tier {
                             peak_rank_act_name = format_season_label(act);
                             break;
@@ -449,15 +494,7 @@ pub fn summarize_mmr(cache: &LocalCache, puuid: &str, raw: &RawMmrResponse) -> P
                 if current_act_uuid.as_deref() == Some(&act.uuid.to_lowercase()) {
                     continue;
                 }
-                let info_opt = seasons
-                    .get(&act.uuid)
-                    .or_else(|| {
-                        seasons
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case(&act.uuid))
-                            .map(|(_, v)| v)
-                    });
-                if let Some(info) = info_opt {
+                if let Some(info) = lookup_season(&act.uuid) {
                     let act_best = season_best_tier(info);
                     if act_best >= 3 {
                         prev_tier = act_best;
@@ -485,6 +522,7 @@ pub fn summarize_mmr(cache: &LocalCache, puuid: &str, raw: &RawMmrResponse) -> P
         }
     }
 
+    let act_history = extract_act_history(cache, raw);
     PlayerMmrSummary {
         puuid: puuid.to_string(),
         current_rank: build_rank_info(cache, latest_tier, latest_rr),
@@ -495,28 +533,98 @@ pub fn summarize_mmr(cache: &LocalCache, puuid: &str, raw: &RawMmrResponse) -> P
         recent_results: Vec::new(),
         recent_outcomes: Vec::new(),
         recent_results_loaded: false,
+        act_history,
     }
+}
+
+pub fn extract_act_history(cache: &LocalCache, raw: &RawMmrResponse) -> Vec<ActRankHistoryItem> {
+    let Some(comp) = raw.queue_skills.get("competitive") else {
+        return Vec::new();
+    };
+    let Some(seasons) = &comp.seasonal_info_by_season_id else {
+        return Vec::new();
+    };
+    let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let mut cached_acts: Vec<SeasonInfo> = cache
+        .list_category::<SeasonInfo>("season")
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.start_time <= now_iso)
+        .collect();
+    cached_acts.sort_by(|a, b| b.start_time.cmp(&a.start_time));
+
+    let mut out = Vec::new();
+    for act in cached_acts {
+        let info_opt = seasons.get(&act.uuid).or_else(|| {
+            seasons
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&act.uuid))
+                .map(|(_, v)| v)
+        });
+        let Some(info) = info_opt else {
+            continue;
+        };
+        let best_tier = season_best_tier(info);
+        if best_tier < 3 && info.number_of_games == 0 {
+            continue;
+        }
+        let rank_info = build_rank_info(cache, best_tier, info.ranked_rating);
+        let wins: u32 = info
+            .wins_by_tier
+            .as_ref()
+            .map(|m| m.values().copied().sum())
+            .unwrap_or(0);
+        out.push(ActRankHistoryItem {
+            season_name: format_season_label(&act),
+            tier_name: rank_info.tier_name,
+            tier_color: rank_info.color_hex,
+            tier_icon: rank_info.icon_url,
+            wins,
+            games_played: info.number_of_games,
+            leaderboard_rank: if info.leaderboard_rank > 0 {
+                Some(info.leaderboard_rank)
+            } else {
+                None
+            },
+        });
+    }
+    out
 }
 
 /// Converts Riot `competitiveupdates` entries (newest-first) into signed outcomes:
 /// `1` = Win, `-1` = Loss, `0` = Draw. Skips unranked/placement placeholder entries.
+/// Converts Riot `competitiveupdates` entries (newest-first) into signed outcomes:
+/// `1` = Win, `-1` = Loss, `0` = Draw.
+/// Skips queue dodges (`MapID == ""` / empty `MatchID`), placement games, and Act resets.
 pub fn extract_recent_comp_outcomes(
     entries: &[RawCompetitiveUpdate],
     max_count: usize,
 ) -> Vec<i8> {
     let mut outcomes = Vec::with_capacity(max_count);
     for entry in entries {
-        if entry.tier_after_update < 3
-            && entry.tier_before_update < 3
-            && entry.ranked_rating_earned == 0
+        if entry.match_id.trim().is_empty()
+            || entry.map_id.as_deref().is_some_and(|m| m.trim().is_empty())
         {
             continue;
         }
-        let outcome = if entry.ranked_rating_earned > 0 {
+        if (entry.tier_before_update < 3 && entry.ranked_rating_earned == 0)
+            || (entry.tier_after_update < 3 && entry.ranked_rating_earned == 0)
+        {
+            continue;
+        }
+        let movement = entry.competitive_movement.trim();
+        let outcome = if movement.eq_ignore_ascii_case("PROMOTED") {
+            1i8
+        } else if movement.eq_ignore_ascii_case("RANK_SHIELD")
+            || movement.eq_ignore_ascii_case("DEMOTED")
+        {
+            -1i8
+        } else if entry.ranked_rating_earned > 0 {
             1i8
         } else if entry.ranked_rating_earned < 0 {
             -1i8
-        } else if entry.tier_after_update > entry.tier_before_update && entry.tier_before_update >= 3 {
+        } else if entry.tier_after_update > entry.tier_before_update && entry.tier_before_update >= 3
+        {
             1i8
         } else if entry.tier_after_update < entry.tier_before_update
             && entry.tier_before_update >= 3
@@ -548,21 +656,25 @@ pub fn summarize_mmr_with_outcomes(
     summary
 }
 
-pub async fn fetch_player_mmr(
+pub async fn fetch_player_mmr_ext(
     http: &reqwest::Client,
     limiter: &RateLimiter,
     cache: &LocalCache,
     shard: &str,
     headers: &HeaderMap,
     puuid: &str,
-) -> PlayerMmrSummary {
-    if let Some(cached) = cache.get_cached_mmr(puuid, MMR_CACHE_TTL_SECS) {
-        return cached;
+    force_refresh: bool,
+    cache_result: bool,
+) -> Result<PlayerMmrSummary, MyValError> {
+    if !force_refresh {
+        if let Some(cached) = cache.get_cached_mmr(puuid, MMR_CACHE_TTL_SECS) {
+            return Ok(cached);
+        }
     }
 
     let mmr_url = format!("{}/mmr/v1/players/{puuid}", pd_base(shard));
     let comp_url = format!(
-        "{}/mmr/v1/players/{puuid}/competitiveupdates?startIndex=0&endIndex=8&queue=competitive",
+        "{}/mmr/v1/players/{puuid}/competitiveupdates?startIndex=0&endIndex=15&queue=competitive",
         pd_base(shard)
     );
 
@@ -570,25 +682,42 @@ pub async fn fetch_player_mmr(
         limiter.request_json_opt::<RawMmrResponse, _>(|| http.get(&mmr_url).headers(headers.clone())),
         limiter.request_json_opt::<RawCompUpdatesLightResponse, _>(|| http.get(&comp_url).headers(headers.clone())),
     );
-    let raw_opt = raw_res.ok().flatten();
-    let comp_opt = comp_res.ok().flatten();
 
-    let (recent_outcomes, recent_loaded) = match comp_opt {
-        Some(resp) => (extract_recent_comp_outcomes(&resp.matches, 5), true),
-        None => (Vec::new(), false),
+    if let Err(e) = &raw_res {
+        if e.is_unauthorized() {
+            return Err(MyValError::Unauthorized(e.to_string()));
+        }
+    }
+    if let Err(e) = &comp_res {
+        if e.is_unauthorized() {
+            return Err(MyValError::Unauthorized(e.to_string()));
+        }
+    }
+
+    let stale_cached = cache.get_cached_mmr(puuid, i64::MAX);
+    let (recent_outcomes, recent_loaded) = match &comp_res {
+        Ok(Some(resp)) => (extract_recent_comp_outcomes(&resp.matches, 5), true),
+        Ok(None) => (Vec::new(), true),
+        Err(_) => (
+            stale_cached
+                .as_ref()
+                .map(|s| s.recent_outcomes.clone())
+                .unwrap_or_default(),
+            false,
+        ),
     };
 
-    match raw_opt {
-        Some(raw) => {
+    match raw_res {
+        Ok(Some(raw)) => {
             let s = summarize_mmr_with_outcomes(cache, puuid, &raw, recent_outcomes, recent_loaded);
-            if recent_loaded {
+            if cache_result && recent_loaded {
                 let _ = cache.put_cached_mmr(&s);
             }
-            s
+            Ok(s)
         }
-        None => {
+        Ok(None) => {
             let recent_results = recent_outcomes.iter().map(|&o| o > 0).collect();
-            PlayerMmrSummary {
+            let s = PlayerMmrSummary {
                 puuid: puuid.to_string(),
                 current_rank: build_rank_info(cache, 0, 0),
                 peak_rank: build_rank_info(cache, 0, 0),
@@ -597,10 +726,89 @@ pub async fn fetch_player_mmr(
                 leaderboard_rank: None,
                 recent_results,
                 recent_outcomes,
-                recent_results_loaded: false,
+                recent_results_loaded: recent_loaded,
+                act_history: Vec::new(),
+            };
+            if cache_result && recent_loaded {
+                let _ = cache.put_cached_mmr(&s);
             }
+            Ok(s)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub async fn fetch_player_mmr(
+    http: &reqwest::Client,
+    limiter: &RateLimiter,
+    cache: &LocalCache,
+    shard: &str,
+    headers: &HeaderMap,
+    puuid: &str,
+) -> PlayerMmrSummary {
+    match fetch_player_mmr_ext(http, limiter, cache, shard, headers, puuid, false, true).await {
+        Ok(s) => s,
+        Err(_) => cache
+            .get_cached_mmr(puuid, i64::MAX)
+            .unwrap_or_else(|| PlayerMmrSummary {
+                puuid: puuid.to_string(),
+                current_rank: build_rank_info(cache, 0, 0),
+                peak_rank: build_rank_info(cache, 0, 0),
+                peak_rank_act_name: String::new(),
+                previous_act_rank: build_rank_info(cache, 0, 0),
+                leaderboard_rank: None,
+                recent_results: Vec::new(),
+                recent_outcomes: Vec::new(),
+                recent_results_loaded: false,
+                act_history: Vec::new(),
+            }),
+    }
+}
+
+pub async fn fetch_recent_match_ids_ext(
+    http: &reqwest::Client,
+    limiter: &RateLimiter,
+    cache: &LocalCache,
+    shard: &str,
+    headers: &HeaderMap,
+    puuid: &str,
+    count: usize,
+    force_refresh: bool,
+    cache_result: bool,
+) -> Result<Vec<String>, MyValError> {
+    if !force_refresh {
+        if let Some(cached) = cache.get_cached_match_history(puuid, MATCH_HISTORY_TTL_SECS) {
+            return Ok(cached);
         }
     }
+    let fetch_end = (count.saturating_mul(3)).clamp(20, 40);
+    let url = format!(
+        "{}/match-history/v1/history/{puuid}?startIndex=0&endIndex={fetch_end}",
+        pd_base(shard)
+    );
+    let raw_opt: Option<RawMatchHistoryResponse> = limiter
+        .request_json_opt(|| http.get(&url).headers(headers.clone()))
+        .await?;
+
+    let ids: Vec<String> = raw_opt
+        .map(|r| {
+            r.history
+                .into_iter()
+                .filter(|e| {
+                    let q = e.queue_id.trim();
+                    !q.is_empty()
+                        && !q.eq_ignore_ascii_case("deathmatch")
+                        && !q.eq_ignore_ascii_case("custom")
+                })
+                .map(|e| e.match_id)
+                .take(count)
+                .collect()
+        })
+        .unwrap_or_default();
+    if cache_result {
+        let _ = cache.put_cached_match_history(puuid, &ids);
+    }
+    Ok(ids)
 }
 
 pub async fn fetch_recent_match_ids(
@@ -612,35 +820,16 @@ pub async fn fetch_recent_match_ids(
     puuid: &str,
     count: usize,
 ) -> Vec<String> {
-    if let Some(cached) = cache.get_cached_match_history(puuid, MATCH_HISTORY_TTL_SECS) {
-        return cached;
+    match fetch_recent_match_ids_ext(
+        http, limiter, cache, shard, headers, puuid, count, false, true,
+    )
+    .await
+    {
+        Ok(ids) => ids,
+        Err(_) => cache
+            .get_cached_match_history(puuid, i64::MAX)
+            .unwrap_or_default(),
     }
-    let url = format!(
-        "{}/match-history/v1/history/{puuid}?startIndex=0&endIndex={count}",
-        pd_base(shard)
-    );
-    let raw_opt: Option<RawMatchHistoryResponse> = limiter
-        .request_json_opt(|| http.get(&url).headers(headers.clone()))
-        .await
-        .ok()
-        .flatten();
-
-    let ids: Vec<String> = raw_opt
-        .map(|r| {
-            r.history
-                .into_iter()
-                .filter(|e| {
-                    let q = e.queue_id.trim();
-                    !q.eq_ignore_ascii_case("deathmatch") && !q.eq_ignore_ascii_case("custom")
-                })
-                .map(|e| e.match_id)
-                .collect()
-        })
-        .unwrap_or_default();
-    if !ids.is_empty() {
-        let _ = cache.put_cached_match_history(puuid, &ids);
-    }
-    ids
 }
 
 fn parse_name_entry(e: RawNameEntry) -> Option<(String, String, String)> {
@@ -789,6 +978,12 @@ pub fn resolve_item_metadata(
                 return ("Title".to_string(), name, None);
             }
             ("Title".to_string(), "Player Title".to_string(), None)
+        }
+        ITEM_TYPE_FLEX => {
+            if let Some(f) = cache.lookup_flex(item_id) {
+                return ("Flex".to_string(), f.display_name, f.display_icon);
+            }
+            ("Flex".to_string(), "Flex".to_string(), None)
         }
         _ => ("Item".to_string(), "Store Item".to_string(), None),
     }

@@ -29,8 +29,8 @@ android {
     applicationId = "com.myval.app"
     minSdk = 26
     targetSdk = 36
-    versionCode = 17
-    versionName = "1.0.6"
+    versionCode = 18
+    versionName = "1.0.7"
     buildConfigField("String", "GITHUB_REPO", "\"Evil-Bane/MyVal\"")
     ndk {
       abiFilters += listOf("arm64-v8a")
@@ -127,6 +127,7 @@ dependencies {
   implementation(libs.androidx.lifecycle.runtime.ktx)
   implementation(libs.androidx.activity.compose)
   implementation(libs.kotlinx.coroutines.android)
+  implementation(libs.androidx.work.runtime.ktx)
 
   // Arch Components
   implementation(libs.androidx.lifecycle.runtime.compose)

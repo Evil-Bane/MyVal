@@ -207,6 +207,14 @@ pub struct MissionAsset {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
+pub struct BattlepassContractAsset {
+    pub uuid: String,
+    pub display_name: String,
+    pub season_uuid: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct AssetSummary {
     pub riot_client_version: String,
     pub synced_at_epoch_secs: i64,

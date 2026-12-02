@@ -5,10 +5,16 @@ import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import com.myval.app.data.SessionKeepAliveWorker
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 
 class MyValApplication : Application(), ImageLoaderFactory {
+    override fun onCreate() {
+        super.onCreate()
+        runCatching { SessionKeepAliveWorker.schedule(this) }
+    }
+
     override fun newImageLoader(): ImageLoader {
         val httpClient = OkHttpClient.Builder()
             .dispatcher(

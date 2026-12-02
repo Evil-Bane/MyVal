@@ -62,7 +62,7 @@ fun RiotLoginScreen(
     isAddingAnotherAccount: Boolean,
     isCompletingAuth: Boolean,
     authError: String?,
-    onRedirectWithTokens: (String, String?) -> Unit,
+    onRedirectWithTokens: (String, String?, String?) -> Unit,
     onClose: () -> Unit,
 ) {
     var pageLoading by remember { mutableStateOf(true) }
@@ -207,9 +207,9 @@ fun RiotLoginScreen(
                             displayZoomControls = false
                             javaScriptCanOpenWindowsAutomatically = true
                             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                            // Strip "; wv" so Riot serves its responsive mobile viewport cleanly
-                            userAgentString = userAgentString.replace("; wv", "")
                         }
+                        val effectiveUa = settings.userAgentString.replace("; wv", "")
+                        settings.userAgentString = effectiveUa
 
                         val cookieManager = CookieManager.getInstance()
                         cookieManager.setAcceptCookie(true)
@@ -228,7 +228,7 @@ fun RiotLoginScreen(
                                     capturedTokenUrl = true
                                     val freshCookies = cookieManager.getCookie("https://auth.riotgames.com")
                                     cookieManager.flush()
-                                    onRedirectWithTokens(url, freshCookies)
+                                    onRedirectWithTokens(url, freshCookies, effectiveUa)
                                     return true
                                 }
                                 return false
@@ -285,6 +285,10 @@ fun RiotLoginScreen(
                             loadUrl(loginUrl)
                         }
                     }
+                },
+                onRelease = { wv ->
+                    wv.stopLoading()
+                    wv.destroy()
                 },
             )
 

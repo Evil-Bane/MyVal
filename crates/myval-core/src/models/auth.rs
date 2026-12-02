@@ -7,6 +7,12 @@ pub struct RegionShard {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RefreshedSessionBundle {
+    pub session: RiotSession,
+    pub merged_cookies: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RiotSession {
     pub puuid: String,
     pub game_name: String,

@@ -397,7 +397,8 @@ fun AboutUpdateBottomSheet(
                                     text = when {
                                         isDownloadingUpdate -> "Downloading..."
                                         hasDownloadedApk -> "Install APK"
-                                        else -> "Download APK"
+                                        availableUpdate?.apkDownloadUrl != null -> "Download APK"
+                                        else -> "Get Update"
                                     },
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 12.sp,

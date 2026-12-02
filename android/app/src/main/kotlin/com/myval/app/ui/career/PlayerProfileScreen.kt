@@ -65,6 +65,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.myval.app.ui.components.MyValPullToRefreshBox
+import com.myval.app.ui.components.SessionExpiredBanner
 import com.myval.app.ui.components.TacticalBadge
 import com.myval.app.ui.components.parseHexColor
 import com.myval.app.ui.theme.ObsidianBg
@@ -91,6 +92,8 @@ fun PlayerProfileScreen(
     profile: PlayerProfileSnapshot?,
     isLoading: Boolean,
     error: String?,
+    isSessionExpired: Boolean = false,
+    onOpenLogin: (() -> Unit)? = null,
     onClose: () -> Unit,
     onRefresh: () -> Unit,
     onOpenSearch: () -> Unit,
@@ -147,7 +150,12 @@ fun PlayerProfileScreen(
                     .padding(24.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                if (error != null && !isLoading) {
+                if (isSessionExpired && onOpenLogin != null) {
+                    SessionExpiredBanner(
+                        message = error ?: "Your Riot session expired. Sign in again to inspect player profiles.",
+                        onOpenLogin = onOpenLogin,
+                    )
+                } else if (error != null && !isLoading) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -186,6 +194,37 @@ fun PlayerProfileScreen(
                 }
             }
             return
+        }
+
+        if (isSessionExpired && onOpenLogin != null) {
+            SessionExpiredBanner(
+                message = error ?: "Riot session expired — showing cached profile.",
+                onOpenLogin = onOpenLogin,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+        } else if (error != null && !isLoading) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(ValRed.copy(alpha = 0.14f))
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = error,
+                    color = ValRed,
+                    fontSize = 12.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Button(
+                    onClick = onRefresh,
+                    colors = ButtonDefaults.buttonColors(containerColor = ValRed),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                    Text("Retry", fontSize = 11.sp)
+                }
+            }
         }
 
         val rankColor = parseHexColor(profile.currentRank.colorHex, ValCyan)
@@ -455,7 +494,7 @@ fun PlayerProfileScreen(
                 }
             }
 
-            // 4. Top Agents
+            // 4. Top Agents + Map Win-Rates + Act Rank History
             if (profile.agentStats.isNotEmpty()) {
                 item {
                     Text(
@@ -472,6 +511,18 @@ fun PlayerProfileScreen(
                             ProfileAgentStatCard(stat)
                         }
                     }
+                }
+            }
+
+            if (profile.mapStats.isNotEmpty()) {
+                item {
+                    MapPerformanceSection(maps = profile.mapStats)
+                }
+            }
+
+            if (profile.actHistory.isNotEmpty()) {
+                item {
+                    ActHistorySection(acts = profile.actHistory)
                 }
             }
 

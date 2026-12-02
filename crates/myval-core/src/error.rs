@@ -27,6 +27,12 @@ pub enum MyValError {
     InvalidInput(String),
 }
 
+impl MyValError {
+    pub fn is_unauthorized(&self) -> bool {
+        matches!(self, Self::Unauthorized(_))
+    }
+}
+
 impl From<reqwest::Error> for MyValError {
     fn from(err: reqwest::Error) -> Self {
         Self::Network(err.to_string())

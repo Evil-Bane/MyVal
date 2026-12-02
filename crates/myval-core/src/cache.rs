@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::MyValError;
 use crate::models::assets::{
-    Agent, AssetSummary, Buddy, BundleAsset, CompetitiveTier, ContentTier, FlexAsset, MapInfo,
-    MissionAsset, PlayerCard, PlayerTitle, Skin, Spray, Weapon,
+    Agent, AssetSummary, BattlepassContractAsset, Buddy, BundleAsset, CompetitiveTier, ContentTier,
+    FlexAsset, MapInfo, MissionAsset, PlayerCard, PlayerTitle, Skin, Spray, Weapon,
 };
 use crate::models::career::{
     CareerSnapshot, KnownPlayerSummary, MatchDetailSnapshot, PlayerProfileSnapshot,
@@ -349,6 +349,10 @@ impl LocalCache {
         self.get_asset("mission", uuid).ok().flatten()
     }
 
+    pub fn lookup_battlepass_contracts(&self) -> Vec<BattlepassContractAsset> {
+        self.list_category("battlepass").unwrap_or_default()
+    }
+
     pub fn list_all_skins(&self) -> Result<Vec<Skin>, MyValError> {
         self.list_category("skin")
     }
@@ -672,14 +676,15 @@ impl LocalCache {
     }
 
     pub fn get_cached_storefront(&self, puuid: &str) -> Result<Option<StorefrontSnapshot>, MyValError> {
-        let conn = self.conn.lock().map_err(|e| MyValError::Storage(e.to_string()))?;
-        let row: Option<String> = conn
-            .query_row(
+        let row: Option<String> = {
+            let conn = self.conn.lock().map_err(|e| MyValError::Storage(e.to_string()))?;
+            conn.query_row(
                 "SELECT json FROM store_cache WHERE LOWER(puuid) = LOWER(?1)",
                 params![puuid.trim()],
                 |r| r.get(0),
             )
-            .optional()?;
+            .optional()?
+        };
         match row {
             Some(j) => {
                 let mut snap: StorefrontSnapshot = serde_json::from_str(&j)?;
@@ -695,6 +700,16 @@ impl LocalCache {
                     }
                     if let Some(ref mut nm) = snap.night_market {
                         nm.remaining_secs = (nm.remaining_secs - elapsed).max(0);
+                    }
+                }
+                if let Ok(wishlist) = self.get_wishlist_set() {
+                    for offer in &mut snap.daily_offers {
+                        offer.is_wishlisted = wishlist.contains(&offer.skin_uuid.to_lowercase());
+                    }
+                    if let Some(ref mut nm) = snap.night_market {
+                        for offer in &mut nm.offers {
+                            offer.is_wishlisted = wishlist.contains(&offer.skin_uuid.to_lowercase());
+                        }
                     }
                 }
                 Ok(Some(snap))
@@ -718,11 +733,36 @@ impl LocalCache {
         };
         let detail: MatchDetailSnapshot = serde_json::from_str(&row?).ok()?;
         // Heal legacy cached rows where Riot match-details omitted player display names
-        // OR predated full 10-player replay position snapshots
+        // OR predated full 10-player replay position snapshots / rich party+economy stats
         if detail
             .scoreboard
             .iter()
             .any(|p| p.display_name.trim().is_empty() || p.display_name == p.agent_name)
+        {
+            return None;
+        }
+        let trimmed_viewer = viewer_puuid.trim();
+        let viewer_exists = !trimmed_viewer.is_empty()
+            && detail
+                .scoreboard
+                .iter()
+                .any(|p| p.puuid.eq_ignore_ascii_case(trimmed_viewer));
+        if viewer_exists {
+            if let Some(me_player) = detail.scoreboard.iter().find(|p| p.is_me) {
+                if !me_player.puuid.eq_ignore_ascii_case(trimmed_viewer) {
+                    // Re-parse for the newly requested perspective so personal duels & weapon_stats belong to viewer_puuid.
+                    return None;
+                }
+            }
+        }
+        let is_econ_queue = matches!(
+            detail.queue_id.trim().to_lowercase().as_str(),
+            "competitive" | "unrated" | "swiftplay" | "premier"
+        );
+        if is_econ_queue
+            && !detail.rounds.is_empty()
+            && detail.rounds.iter().all(|r| r.my_team_buy_type.is_empty())
+            && detail.duels.is_empty()
         {
             return None;
         }
@@ -767,6 +807,23 @@ impl LocalCache {
         Some(reperspective_match_detail(detail, viewer_puuid))
     }
 
+    pub fn invalidate_mmr_and_history_for_players(&self, puuids: &[String]) {
+        if puuids.is_empty() {
+            return;
+        }
+        let Ok(conn) = self.conn.lock() else {
+            return;
+        };
+        for puuid in puuids {
+            let key = puuid.trim().to_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            let _ = conn.execute("DELETE FROM mmr_cache WHERE LOWER(puuid) = ?1", params![key]);
+            let _ = conn.execute("DELETE FROM match_history_cache WHERE LOWER(puuid) = ?1", params![key]);
+        }
+    }
+
     pub fn clear_mmr_and_career_cache(&self) -> Result<(), MyValError> {
         let conn = self.conn.lock().map_err(|e| MyValError::Storage(e.to_string()))?;
         conn.execute("DELETE FROM mmr_cache", [])?;
@@ -776,11 +833,13 @@ impl LocalCache {
     }
 
     pub fn put_owned_skin_uuids(&self, puuid: &str, skin_uuids: &[String]) -> Result<(), MyValError> {
+        let key = puuid.trim().to_lowercase();
         let json = serde_json::to_string(skin_uuids)?;
         let conn = self.conn.lock().map_err(|e| MyValError::Storage(e.to_string()))?;
+        conn.execute("DELETE FROM owned_entitlements WHERE LOWER(puuid) = ?1 AND puuid != ?1", params![key])?;
         conn.execute(
             "INSERT OR REPLACE INTO owned_entitlements (puuid, json, cached_at) VALUES (?1, ?2, ?3)",
-            params![puuid, json, Self::now_secs()],
+            params![key, json, Self::now_secs()],
         )?;
         Ok(())
     }
@@ -922,7 +981,7 @@ impl LocalCache {
 
     pub fn needs_asset_resync(&self) -> bool {
         let ver = self.get_meta("assets_schema_version").ok().flatten();
-        if ver.as_deref() != Some("4") {
+        if ver.as_deref() != Some("5") {
             return true;
         }
         let synced_at = self
@@ -1310,16 +1369,31 @@ pub fn reperspective_match_detail(
     if trimmed.is_empty() {
         return detail;
     }
-    if let Some(target_team) = detail
+    let is_ffa = detail.queue_id.trim().eq_ignore_ascii_case("deathmatch");
+    if let Some((target_team, target_kills)) = detail
         .scoreboard
         .iter()
         .find(|p| p.puuid.eq_ignore_ascii_case(trimmed))
-        .map(|p| p.team_id.clone())
+        .map(|p| (p.team_id.clone(), p.kills))
     {
-        if !target_team.eq_ignore_ascii_case(&detail.my_team_id) {
+        if is_ffa {
+            let max_other_kills = detail
+                .scoreboard
+                .iter()
+                .filter(|p| !p.puuid.eq_ignore_ascii_case(trimmed))
+                .map(|p| p.kills)
+                .max()
+                .unwrap_or(0);
+            detail.my_team_id = target_team;
+            detail.my_team_score = target_kills;
+            detail.enemy_team_score = max_other_kills;
+            detail.won = target_kills >= max_other_kills && target_kills > 0;
+        } else if !target_team.eq_ignore_ascii_case(&detail.my_team_id) {
             std::mem::swap(&mut detail.my_team_score, &mut detail.enemy_team_score);
             detail.my_team_id = target_team;
-            detail.won = detail.my_team_score > detail.enemy_team_score;
+            if detail.my_team_score != detail.enemy_team_score {
+                detail.won = detail.my_team_score > detail.enemy_team_score;
+            }
         }
         for p in &mut detail.scoreboard {
             p.is_me = p.puuid.eq_ignore_ascii_case(trimmed);

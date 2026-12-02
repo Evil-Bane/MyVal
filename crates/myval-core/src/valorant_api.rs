@@ -6,9 +6,9 @@ use serde::Deserialize;
 use crate::cache::LocalCache;
 use crate::error::MyValError;
 use crate::models::assets::{
-    Agent, AgentAbility, AssetSummary, Buddy, BundleAsset, CompetitiveTier, ContentTier, FlexAsset,
-    MapInfo, MissionAsset, PlayerCard, PlayerTitle, SeasonInfo, Skin, SkinChroma, SkinLevel,
-    Spray, Weapon,
+    Agent, AgentAbility, AssetSummary, BattlepassContractAsset, Buddy, BundleAsset,
+    CompetitiveTier, ContentTier, FlexAsset, MapInfo, MissionAsset, PlayerCard, PlayerTitle,
+    SeasonInfo, Skin, SkinChroma, SkinLevel, Spray, Weapon,
 };
 
 const BASE_URL: &str = "https://valorant-api.com/v1";
@@ -250,6 +250,21 @@ struct RawMission {
     mission_type: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawContractCatalogEntry {
+    uuid: String,
+    display_name: String,
+    content: Option<RawContractCatalogContent>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawContractCatalogContent {
+    relation_type: Option<String>,
+    relation_uuid: Option<String>,
+}
+
 pub fn normalize_hex_color(raw: &str, fallback: &str) -> String {
     let trimmed = raw.trim().trim_start_matches('#');
     if trimmed.len() >= 6 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -303,6 +318,7 @@ pub async fn sync_all_assets(
         seasons_res,
         flex_res,
         missions_res,
+        contracts_res,
     ) = tokio::join!(
         fetch_json::<RawVersion>(http, "version"),
         fetch_json::<Vec<RawAgent>>(http, "agents?isPlayableCharacter=true"),
@@ -319,6 +335,7 @@ pub async fn sync_all_assets(
         fetch_json::<Vec<RawSeason>>(http, "seasons"),
         fetch_json::<Vec<RawFlex>>(http, "flex"),
         fetch_json::<Vec<RawMission>>(http, "missions"),
+        fetch_json::<Vec<RawContractCatalogEntry>>(http, "contracts"),
     );
 
     let version = version_res?;
@@ -606,8 +623,28 @@ pub async fn sync_all_assets(
         let _ = cache.replace_category("mission", &missions, |m| m.uuid.clone());
     }
 
+    if let Ok(raw_contracts) = contracts_res {
+        let bp_contracts: Vec<BattlepassContractAsset> = raw_contracts
+            .into_iter()
+            .filter_map(|c| {
+                let content = c.content?;
+                let rel_type = content.relation_type.unwrap_or_default();
+                let season_uuid = content.relation_uuid.unwrap_or_default().trim().to_string();
+                if !rel_type.eq_ignore_ascii_case("Season") || season_uuid.is_empty() {
+                    return None;
+                }
+                Some(BattlepassContractAsset {
+                    uuid: c.uuid,
+                    display_name: c.display_name,
+                    season_uuid,
+                })
+            })
+            .collect();
+        let _ = cache.replace_category("battlepass", &bp_contracts, |b| b.uuid.clone());
+    }
+
     let _ = cache.clear_mmr_and_career_cache();
     cache.set_meta("assets_synced_at", &LocalCache::now_secs().to_string())?;
-    cache.set_meta("assets_schema_version", "4")?;
+    cache.set_meta("assets_schema_version", "5")?;
     cache.get_asset_summary()
 }

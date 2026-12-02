@@ -8,10 +8,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 import uniffi.myval_ffi.SessionSummary
 import java.security.KeyStore
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import java.security.KeyException
 
 data class StoredAccountRecord(
     val puuid: String,
@@ -25,11 +27,13 @@ data class StoredAccountRecord(
     val rankIconUrl: String? = null,
     val expiresAtEpochSecs: Long = 0L,
     val addedAtEpochMillis: Long = System.currentTimeMillis(),
+    val needsReauth: Boolean = false,
 )
 
 data class AccountVault(
     val activePuuid: String? = null,
     val accounts: List<StoredAccountRecord> = emptyList(),
+    val webUserAgent: String? = null,
 )
 
 /**
@@ -39,19 +43,34 @@ data class AccountVault(
 class SecureSessionStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    private sealed interface DecryptOutcome {
+        data class Ok(val plaintext: String) : DecryptOutcome
+        data object Corrupted : DecryptOutcome
+        data object TransientError : DecryptOutcome
+    }
+
     @Synchronized
     fun loadVault(): AccountVault {
         val rawEncryptedVault = prefs.getString(KEY_VAULT, null)
+        var transientKeystoreGlitch = false
         if (!rawEncryptedVault.isNullOrBlank()) {
-            val decrypted = decryptString(rawEncryptedVault)
-            if (decrypted != null) {
-                parseVaultJson(decrypted)?.let { return it }
+            when (val outcome = decryptStringOutcome(rawEncryptedVault)) {
+                is DecryptOutcome.Ok -> parseVaultJson(outcome.plaintext)?.let { return it }
+                DecryptOutcome.TransientError -> transientKeystoreGlitch = true
+                DecryptOutcome.Corrupted -> Unit
             }
+        }
+        if (transientKeystoreGlitch) {
+            return AccountVault()
         }
 
         // Seamless one-time migration from single-account KEY_SESSION storage.
         val legacyPayload = prefs.getString(KEY_SESSION, null)
-        val legacyJson = legacyPayload?.let(::decryptString)
+        val legacyOutcome = legacyPayload?.let(::decryptStringOutcome)
+        if (legacyOutcome is DecryptOutcome.TransientError) {
+            return AccountVault()
+        }
+        val legacyJson = (legacyOutcome as? DecryptOutcome.Ok)?.plaintext
         val migratedRecord = legacyJson?.let(::recordFromLegacySessionJson)
         if (migratedRecord != null) {
             val vault = AccountVault(
@@ -63,7 +82,7 @@ class SecureSessionStore(context: Context) {
             return vault
         }
 
-        // Discard undecryptable vault/legacy blobs so corrupted Keystore states never trap users
+        // Discard undecryptable vault/legacy blobs only when keys or ciphertext are genuinely corrupted
         if (!rawEncryptedVault.isNullOrBlank() || !legacyPayload.isNullOrBlank()) {
             prefs.edit().remove(KEY_VAULT).remove(KEY_SESSION).apply()
         }
@@ -76,6 +95,7 @@ class SecureSessionStore(context: Context) {
         sessionJson: String,
         ssoCookies: String? = null,
         setActive: Boolean = true,
+        webUserAgent: String? = null,
     ): AccountVault {
         val current = loadVault()
         val existing = current.accounts.firstOrNull { it.puuid.equals(summary.puuid, ignoreCase = true) }
@@ -92,6 +112,7 @@ class SecureSessionStore(context: Context) {
             rankIconUrl = existing?.rankIconUrl,
             expiresAtEpochSecs = summary.expiresAtEpochSecs,
             addedAtEpochMillis = existing?.addedAtEpochMillis ?: System.currentTimeMillis(),
+            needsReauth = false,
         )
         val filtered = current.accounts.filterNot { it.puuid.equals(summary.puuid, ignoreCase = true) }
         val newList = if (existing != null) {
@@ -102,7 +123,53 @@ class SecureSessionStore(context: Context) {
             filtered + updatedEntry
         }
         val nextActive = if (setActive) summary.puuid else (current.activePuuid ?: summary.puuid)
-        return AccountVault(activePuuid = nextActive, accounts = newList).also(::saveVault)
+        val nextUa = webUserAgent?.takeIf { it.isNotBlank() } ?: current.webUserAgent
+        return AccountVault(activePuuid = nextActive, accounts = newList, webUserAgent = nextUa).also(::saveVault)
+    }
+
+    @Synchronized
+    fun updateRefreshedCredentials(
+        puuid: String,
+        summary: SessionSummary,
+        sessionJson: String,
+        mergedCookies: String?,
+    ): AccountVault {
+        val current = loadVault()
+        if (current.accounts.none { it.puuid.equals(puuid, ignoreCase = true) }) {
+            return current
+        }
+        val nextList = current.accounts.map { acc ->
+            if (acc.puuid.equals(puuid, ignoreCase = true)) {
+                acc.copy(
+                    riotId = summary.riotId,
+                    region = summary.region,
+                    shard = summary.shard,
+                    sessionJson = sessionJson,
+                    ssoCookies = mergedCookies?.takeIf { it.isNotBlank() } ?: acc.ssoCookies,
+                    expiresAtEpochSecs = summary.expiresAtEpochSecs,
+                    needsReauth = false,
+                )
+            } else {
+                acc
+            }
+        }
+        return current.copy(accounts = nextList).also(::saveVault)
+    }
+
+    @Synchronized
+    fun markAccountNeedsReauth(puuid: String, needsReauth: Boolean): AccountVault {
+        val current = loadVault()
+        if (current.accounts.none { it.puuid.equals(puuid, ignoreCase = true) }) {
+            return current
+        }
+        val nextList = current.accounts.map { acc ->
+            if (acc.puuid.equals(puuid, ignoreCase = true)) {
+                acc.copy(needsReauth = needsReauth)
+            } else {
+                acc
+            }
+        }
+        return current.copy(accounts = nextList).also(::saveVault)
     }
 
     @Synchronized
@@ -170,6 +237,7 @@ class SecureSessionStore(context: Context) {
     private fun saveVault(vault: AccountVault) {
         val root = JSONObject().apply {
             put("activePuuid", vault.activePuuid ?: JSONObject.NULL)
+            put("webUserAgent", vault.webUserAgent ?: JSONObject.NULL)
             val arr = JSONArray()
             vault.accounts.forEach { acc ->
                 arr.put(
@@ -185,6 +253,7 @@ class SecureSessionStore(context: Context) {
                         put("rankIconUrl", acc.rankIconUrl ?: JSONObject.NULL)
                         put("expiresAtEpochSecs", acc.expiresAtEpochSecs)
                         put("addedAtEpochMillis", acc.addedAtEpochMillis)
+                        put("needsReauth", acc.needsReauth)
                     },
                 )
             }
@@ -197,6 +266,7 @@ class SecureSessionStore(context: Context) {
     private fun parseVaultJson(rawJson: String): AccountVault? = runCatching {
         val root = JSONObject(rawJson)
         val active = root.optString("activePuuid", "").takeIf { it.isNotBlank() && !root.isNull("activePuuid") }
+        val webUa = root.optString("webUserAgent", "").takeIf { it.isNotBlank() && !root.isNull("webUserAgent") }
         val arr = root.optJSONArray("accounts") ?: JSONArray()
         val list = buildList {
             for (i in 0 until arr.length()) {
@@ -217,13 +287,14 @@ class SecureSessionStore(context: Context) {
                         rankIconUrl = if (o.isNull("rankIconUrl")) null else o.optString("rankIconUrl").takeIf { it.isNotBlank() },
                         expiresAtEpochSecs = o.optLong("expiresAtEpochSecs", 0L),
                         addedAtEpochMillis = o.optLong("addedAtEpochMillis", System.currentTimeMillis()),
+                        needsReauth = o.optBoolean("needsReauth", false),
                     ),
                 )
             }
         }
         val resolvedActive = active?.takeIf { target -> list.any { it.puuid.equals(target, ignoreCase = true) } }
             ?: list.firstOrNull()?.puuid
-        AccountVault(activePuuid = resolvedActive, accounts = list)
+        AccountVault(activePuuid = resolvedActive, accounts = list, webUserAgent = webUa)
     }.getOrNull()
 
     private fun recordFromLegacySessionJson(sessionJson: String): StoredAccountRecord? = runCatching {
@@ -254,8 +325,8 @@ class SecureSessionStore(context: Context) {
             val iv = cipher.iv
             val ciphertext = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
             "${Base64.encodeToString(iv, Base64.NO_WRAP)}:${Base64.encodeToString(ciphertext, Base64.NO_WRAP)}"
-        } catch (_: Exception) {
-            // Reset corrupted KeyStore entry and retry once cleanly
+        } catch (ex: KeyException) {
+            // Reset permanently invalidated/corrupted KeyStore entry and retry once cleanly
             resetSecretKey()
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
@@ -265,16 +336,24 @@ class SecureSessionStore(context: Context) {
         }
     }
 
-    private fun decryptString(payload: String): String? {
+    private fun decryptStringOutcome(payload: String): DecryptOutcome {
         val parts = payload.split(':', limit = 2)
-        if (parts.size != 2) return null
-        return runCatching {
+        if (parts.size != 2) return DecryptOutcome.Corrupted
+        return try {
             val iv = Base64.decode(parts[0], Base64.NO_WRAP)
             val ciphertext = Base64.decode(parts[1], Base64.NO_WRAP)
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(), GCMParameterSpec(128, iv))
-            String(cipher.doFinal(ciphertext), Charsets.UTF_8)
-        }.getOrNull()
+            DecryptOutcome.Ok(String(cipher.doFinal(ciphertext), Charsets.UTF_8))
+        } catch (_: AEADBadTagException) {
+            DecryptOutcome.Corrupted
+        } catch (_: KeyException) {
+            DecryptOutcome.Corrupted
+        } catch (_: IllegalArgumentException) {
+            DecryptOutcome.Corrupted
+        } catch (_: Exception) {
+            DecryptOutcome.TransientError
+        }
     }
 
     private fun resetSecretKey() {

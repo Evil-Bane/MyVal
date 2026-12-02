@@ -15,6 +15,7 @@ pub struct CompetitiveMatchUpdate {
     pub rr_after: i32,
     pub rr_delta: i32,
     pub won: bool,
+    pub is_draw: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -29,6 +30,31 @@ pub struct AgentPerformanceStat {
     pub avg_acs: f64,
     pub kd_ratio: f64,
     pub hs_percent: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct MapPerformanceStat {
+    pub map_name: String,
+    pub map_splash: Option<String>,
+    pub matches_played: u32,
+    pub wins: u32,
+    pub win_rate_percent: f64,
+    pub avg_acs: f64,
+    pub kd_ratio: f64,
+    pub kast_percent: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ActRankHistoryItem {
+    pub season_name: String,
+    pub tier_name: String,
+    pub tier_color: String,
+    pub tier_icon: Option<String>,
+    pub wins: u32,
+    pub games_played: u32,
+    pub leaderboard_rank: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -78,6 +104,8 @@ pub struct CareerSnapshot {
     pub rr_trend: Vec<CompetitiveMatchUpdate>,
     pub recent_matches: Vec<MatchHistoryItem>,
     pub agent_stats: Vec<AgentPerformanceStat>,
+    pub map_stats: Vec<MapPerformanceStat>,
+    pub act_history: Vec<ActRankHistoryItem>,
     pub contract: ContractProgressSnapshot,
     pub penalties: Vec<AccountPenalty>,
     pub missions: Vec<MissionProgress>,
@@ -95,6 +123,7 @@ pub struct MatchHistoryItem {
     pub my_team_rounds: i32,
     pub enemy_team_rounds: i32,
     pub won: bool,
+    pub is_draw: bool,
     pub my_agent_name: String,
     pub my_agent_icon: Option<String>,
     pub my_kills: i32,
@@ -103,7 +132,45 @@ pub struct MatchHistoryItem {
     pub my_acs: i32,
     pub my_hs_percent: f64,
     pub my_adr: i32,
+    pub kast_percent: f64,
+    pub damage_delta_per_round: i32,
+    pub party_size: u32,
+    pub party_label: Option<String>,
     pub rr_delta: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct MatchPartyBadge {
+    pub group_id: String,
+    pub label: String,
+    pub team_id: String,
+    pub member_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PlayerDuelRecord {
+    pub opponent_puuid: String,
+    pub opponent_name: String,
+    pub opponent_agent: String,
+    pub opponent_agent_icon: Option<String>,
+    pub party_label: Option<String>,
+    pub kills: i32,
+    pub deaths: i32,
+    pub assists: i32,
+    pub damage_dealt: i32,
+    pub damage_taken: i32,
+    pub first_kills: i32,
+    pub first_deaths: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct MatchWeaponStat {
+    pub weapon_name: String,
+    pub weapon_icon: Option<String>,
+    pub kills: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -117,13 +184,36 @@ pub struct ScoreboardPlayer {
     pub agent_icon: Option<String>,
     pub rank_name: String,
     pub rank_color: String,
+    pub party_group_id: Option<String>,
+    pub party_group_label: Option<String>,
+    pub party_group_size: u32,
     pub kills: i32,
     pub deaths: i32,
     pub assists: i32,
     pub acs: i32,
     pub adr: i32,
     pub hs_percent: f64,
+    pub kast_percent: f64,
+    pub damage_dealt: i32,
+    pub damage_taken: i32,
+    pub damage_delta_per_round: i32,
     pub first_bloods: i32,
+    pub first_deaths: i32,
+    pub multikills_2k: u32,
+    pub multikills_3k: u32,
+    pub multikills_4k: u32,
+    pub aces: u32,
+    pub clutches_won: u32,
+    pub clutches_attempts: u32,
+    pub plants: u32,
+    pub defuses: u32,
+    pub top_weapon_name: String,
+    pub top_weapon_kills: u32,
+    pub ability_casts_total: u32,
+    pub grenade_casts: u32,
+    pub ability1_casts: u32,
+    pub ability2_casts: u32,
+    pub ultimate_casts: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -170,6 +260,11 @@ pub struct RoundReplayData {
     pub round_num: u32,
     pub winning_team: String,
     pub end_type: String,
+    pub ceremony: String,
+    pub my_team_loadout_value: i32,
+    pub enemy_team_loadout_value: i32,
+    pub my_team_buy_type: String,
+    pub enemy_team_buy_type: String,
     pub plant_time_secs: Option<f64>,
     pub plant_site: Option<String>,
     pub planter_name: Option<String>,
@@ -198,8 +293,12 @@ pub struct MatchDetailSnapshot {
     pub my_team_score: i32,
     pub enemy_team_score: i32,
     pub won: bool,
+    pub my_party_label: Option<String>,
+    pub party_groups: Vec<MatchPartyBadge>,
     pub scoreboard: Vec<ScoreboardPlayer>,
     pub rounds: Vec<RoundReplayData>,
+    pub duels: Vec<PlayerDuelRecord>,
+    pub weapon_stats: Vec<MatchWeaponStat>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -238,5 +337,7 @@ pub struct PlayerProfileSnapshot {
     pub current_streak_label: String,
     pub rr_trend: Vec<CompetitiveMatchUpdate>,
     pub agent_stats: Vec<AgentPerformanceStat>,
+    pub map_stats: Vec<MapPerformanceStat>,
+    pub act_history: Vec<ActRankHistoryItem>,
     pub recent_matches: Vec<MatchHistoryItem>,
 }

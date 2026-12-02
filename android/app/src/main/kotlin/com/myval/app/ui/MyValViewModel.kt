@@ -4,6 +4,7 @@ import android.app.Application
 import android.os.SystemClock
 import android.util.Log
 import android.webkit.CookieManager
+import android.webkit.WebSettings
 import android.webkit.WebStorage
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -13,6 +14,7 @@ import com.myval.app.data.AppReleaseInfo
 import com.myval.app.data.AppUpdateChecker
 import com.myval.app.data.EngineHolder
 import com.myval.app.data.SecureSessionStore
+import com.myval.app.data.SessionKeepAliveWorker
 import com.myval.app.data.StoredAccountRecord
 import java.io.File
 import java.util.Locale
@@ -26,6 +28,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.myval_ffi.Agent
 import uniffi.myval_ffi.AssetSummary
@@ -70,6 +74,9 @@ data class MyValUiState(
     val showLoginWebView: Boolean = false,
     val isAddingAnotherAccount: Boolean = false,
     val authError: String? = null,
+    val isSessionExpired: Boolean = false,
+    val showSessionExpiredPopup: Boolean = false,
+    val sessionExpiredMessage: String? = null,
     val assetSummary: AssetSummary? = null,
     val isSyncingAssets: Boolean = false,
     val assetError: String? = null,
@@ -144,7 +151,14 @@ class MyValViewModel(application: Application) : AndroidViewModel(application) {
 
     private var livePollingJob: Job? = null
     private var countdownJob: Job? = null
+    private var proactiveRefreshJob: Job? = null
     private var slowNetworkWatchdogJob: Job? = null
+    private var searchSkinsJob: Job? = null
+    private var searchPlayersJob: Job? = null
+    private var updateCheckJob: Job? = null
+    private val refreshMutex = Mutex()
+    private var sessionGeneration: Long = 0L
+    private var expiredSessionPuuid: String? = null
     private var activeNetworkOps: Int = 0
     private var explorerLoaded: Boolean = false
     private var dismissedUpdateTag: String? = null
@@ -313,59 +327,210 @@ class MyValViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             if (restoredSummary != null && latestRecordForRefresh != null) {
+                SessionKeepAliveWorker.schedule(getApplication())
                 val nowEpochSecs = System.currentTimeMillis() / 1000L
-                if (restoredSummary.expiresAtEpochSecs <= nowEpochSecs + 300L) {
-                    beginNetworkOp("Refreshing Riot session token...")
-                    try {
-                        val refreshed = trySilentCookieRefresh(latestRecordForRefresh)
-                        if (refreshed != null && _uiState.value.session?.puuid.equals(refreshed.puuid, ignoreCase = true)) {
-                            val refreshedAccounts = withContext(Dispatchers.IO) { sessionStore.loadVault().accounts }
-                            _uiState.update {
-                                it.copy(
-                                    session = refreshed,
-                                    savedAccounts = refreshedAccounts,
-                                )
+                if (latestRecordForRefresh.needsReauth) {
+                    handleAuthExpired(
+                        puuid = latestRecordForRefresh.puuid,
+                        reason = "Your Riot session expired while offline. Sign in again to reconnect Live Hub, Store & Career.",
+                    )
+                } else {
+                    if (restoredSummary.expiresAtEpochSecs <= nowEpochSecs + 600L) {
+                        beginNetworkOp("Refreshing Riot session token...")
+                        try {
+                            val refreshed = trySilentCookieRefresh(latestRecordForRefresh)
+                            if (refreshed != null && _uiState.value.session?.puuid.equals(refreshed.puuid, ignoreCase = true)) {
+                                val refreshedAccounts = withContext(Dispatchers.IO) { sessionStore.loadVault().accounts }
+                                _uiState.update {
+                                    it.copy(
+                                        session = refreshed,
+                                        savedAccounts = refreshedAccounts,
+                                    )
+                                }
                             }
+                        } finally {
+                            endNetworkOp()
                         }
-                    } finally {
-                        endNetworkOp()
                     }
+                    startProactiveRefreshLoop()
+                    refreshAllAuthenticatedData()
                 }
-                refreshAllAuthenticatedData()
             }
         }
     }
 
-    private suspend fun trySilentCookieRefresh(targetRecord: StoredAccountRecord? = null): SessionSummary? {
-        val activePuuid = targetRecord?.puuid ?: _uiState.value.session?.puuid ?: return null
-        val vault = withContext(Dispatchers.IO) { sessionStore.loadVault() }
-        val record = targetRecord ?: vault.accounts.firstOrNull { it.puuid.equals(activePuuid, ignoreCase = true) }
-        val storedCookie = record?.ssoCookies?.takeIf { it.isNotBlank() }
-        val webViewFallback = if (storedCookie == null && vault.accounts.size <= 1) {
-            runCatching { CookieManager.getInstance().getCookie("https://auth.riotgames.com") }.getOrNull()
-        } else {
-            null
-        }
-        val cookie = storedCookie ?: webViewFallback
-        if (cookie.isNullOrBlank()) return null
+    private fun resolveFallbackUserAgent(vaultUa: String?): String? {
+        vaultUa?.takeIf { it.isNotBlank() }?.let { return it }
+        return runCatching {
+            WebSettings.getDefaultUserAgent(getApplication()).replace("; wv", "")
+        }.getOrNull()
+    }
 
-        return withContext(Dispatchers.IO) {
-            runCatching {
-                val refreshed = engine.refreshSessionFromCookie(cookie)
-                if (!refreshed.puuid.equals(activePuuid, ignoreCase = true)) {
-                    record?.sessionJson?.let { runCatching { engine.restoreSessionJson(it) } }
-                    return@runCatching null
+    private fun startProactiveRefreshLoop() {
+        proactiveRefreshJob?.cancel()
+        val s = _uiState.value
+        if (!s.isAppForegrounded || s.session == null || s.isSessionExpired) return
+        proactiveRefreshJob = viewModelScope.launch {
+            while (isActive) {
+                delay(60_000L)
+                val state = _uiState.value
+                val sess = state.session ?: break
+                if (!state.isAppForegrounded || state.isSessionExpired) break
+                val remainingSecs = sess.expiresAtEpochSecs - (System.currentTimeMillis() / 1000L)
+                if (remainingSecs <= 900L) {
+                    trySilentCookieRefresh(force = true)
                 }
-                val exported = engine.exportSessionJson()
-                if (exported != null) {
-                    val updatedVault = sessionStore.upsertAccount(refreshed, exported, cookie, setActive = true)
-                    _uiState.update { it.copy(savedAccounts = updatedVault.accounts) }
-                }
-                Log.d("MyVal", "Silently refreshed Riot token for ${refreshed.riotId}")
-                refreshed
-            }.onFailure { err ->
-                Log.d("MyVal", "Silent cookie refresh skipped: ${err.message}")
-            }.getOrNull()
+            }
+        }
+    }
+
+    private suspend fun handleAuthExpired(puuid: String, reason: String?) {
+        val cleanReason = reason?.takeIf { it.isNotBlank() }
+            ?: "Your Riot session expired and couldn't auto-refresh. Sign in again to resume live updates."
+        val updatedVault = withContext(Dispatchers.IO) {
+            sessionStore.markAccountNeedsReauth(puuid, needsReauth = true)
+        }
+        if (!_uiState.value.session?.puuid.equals(puuid, ignoreCase = true)) {
+            _uiState.update { it.copy(savedAccounts = updatedVault.accounts) }
+            return
+        }
+        livePollingJob?.cancel()
+        proactiveRefreshJob?.cancel()
+        val shouldPopup = !expiredSessionPuuid.equals(puuid, ignoreCase = true)
+        expiredSessionPuuid = puuid
+        _uiState.update { state ->
+            state.copy(
+                savedAccounts = updatedVault.accounts,
+                isSessionExpired = true,
+                showSessionExpiredPopup = state.showSessionExpiredPopup || shouldPopup,
+                sessionExpiredMessage = cleanReason,
+                isPollingLive = false,
+                isManualPollingLive = false,
+                isMutatingLiveAction = false,
+                liveError = cleanReason,
+                liveState = LiveState.Idle(
+                    message = "Riot session expired — sign in again to resume Live Hub.",
+                    recommendedPollSecs = 15u,
+                ),
+            )
+        }
+    }
+
+    fun dismissSessionExpiredPopup() {
+        _uiState.update { it.copy(showSessionExpiredPopup = false) }
+    }
+
+    fun reauthenticateExpiredAccount() {
+        val current = _uiState.value.session
+        val multi = _uiState.value.savedAccounts.size > 1
+        _uiState.update {
+            it.copy(
+                showSessionExpiredPopup = false,
+                showAccountsSheet = false,
+                showLoginWebView = true,
+                isAddingAnotherAccount = multi,
+                authError = null,
+                actionBanner = current?.let { s -> "Sign in again to reconnect ${s.riotId}" },
+            )
+        }
+    }
+
+    private suspend fun trySilentCookieRefresh(
+        targetRecord: StoredAccountRecord? = null,
+        force: Boolean = false,
+    ): SessionSummary? {
+        val activePuuid = targetRecord?.puuid ?: _uiState.value.session?.puuid ?: return null
+        val startGen = sessionGeneration
+        return refreshMutex.withLock {
+            if (targetRecord == null && startGen != sessionGeneration) return@withLock null
+            val nowEpoch = System.currentTimeMillis() / 1000L
+            val curUiSess = _uiState.value.session
+            if (!force &&
+                curUiSess != null &&
+                curUiSess.puuid.equals(activePuuid, ignoreCase = true) &&
+                !_uiState.value.isSessionExpired &&
+                curUiSess.expiresAtEpochSecs > nowEpoch + 300L
+            ) {
+                return@withLock curUiSess
+            }
+
+            val vault = withContext(Dispatchers.IO) { sessionStore.loadVault() }
+            val record = targetRecord ?: vault.accounts.firstOrNull { it.puuid.equals(activePuuid, ignoreCase = true) }
+            val storedCookie = record?.ssoCookies?.takeIf { it.isNotBlank() }
+            val webViewFallback = if (storedCookie == null && vault.accounts.size <= 1) {
+                runCatching { CookieManager.getInstance().getCookie("https://auth.riotgames.com") }.getOrNull()
+            } else {
+                null
+            }
+            val cookie = storedCookie ?: webViewFallback
+            if (cookie.isNullOrBlank()) {
+                handleAuthExpired(
+                    puuid = activePuuid,
+                    reason = "Riot session expired and no saved login cookies remain. Sign in again to continue.",
+                )
+                return@withLock null
+            }
+
+            val effectiveUa = resolveFallbackUserAgent(vault.webUserAgent)
+            val result = withContext(Dispatchers.IO) {
+                runCatching { engine.refreshSessionWithCookies(cookie, effectiveUa) }
+            }
+
+            result.fold(
+                onSuccess = { bundle ->
+                    val refreshed = bundle.session
+                    if (!refreshed.puuid.equals(activePuuid, ignoreCase = true)) {
+                        record?.sessionJson?.let { oldJson ->
+                            withContext(Dispatchers.IO) { runCatching { engine.restoreSessionJson(oldJson) } }
+                        }
+                        handleAuthExpired(
+                            puuid = activePuuid,
+                            reason = "Saved login belongs to another Riot account. Sign in again for ${record?.riotId ?: "this account"}.",
+                        )
+                        return@withLock null
+                    }
+                    if (targetRecord == null && startGen != sessionGeneration) {
+                        return@withLock null
+                    }
+                    val updatedVault = withContext(Dispatchers.IO) {
+                        sessionStore.upsertAccount(
+                            summary = refreshed,
+                            sessionJson = bundle.sessionJson,
+                            ssoCookies = bundle.mergedCookies,
+                            setActive = true,
+                            webUserAgent = effectiveUa,
+                        )
+                    }
+                    expiredSessionPuuid = null
+                    _uiState.update { state ->
+                        if (state.session?.puuid.equals(activePuuid, ignoreCase = true) || state.session == null) {
+                            state.copy(
+                                session = refreshed,
+                                savedAccounts = updatedVault.accounts,
+                                isSessionExpired = false,
+                                showSessionExpiredPopup = false,
+                                sessionExpiredMessage = null,
+                                liveError = null,
+                            )
+                        } else {
+                            state.copy(savedAccounts = updatedVault.accounts)
+                        }
+                    }
+                    startProactiveRefreshLoop()
+                    Log.d("MyVal", "Silently refreshed Riot token & rotated cookies for ${refreshed.riotId}")
+                    refreshed
+                },
+                onFailure = { err ->
+                    Log.d("MyVal", "Silent cookie refresh failed: ${err.message}")
+                    if (err is FfiException.Unauthorized) {
+                        handleAuthExpired(
+                            puuid = activePuuid,
+                            reason = "Your Riot session expired and could not be auto-refreshed. Sign in again to reconnect.",
+                        )
+                    }
+                    null
+                },
+            )
         }
     }
 
@@ -423,10 +588,10 @@ class MyValViewModel(application: Application) : AndroidViewModel(application) {
             }
             val err = first.exceptionOrNull()
             if (err is FfiException.Unauthorized && _uiState.value.session?.puuid.equals(requestPuuid, ignoreCase = true)) {
-                val refreshed = trySilentCookieRefresh()
+                val refreshed = trySilentCookieRefresh(force = true)
                 if (refreshed != null && refreshed.puuid.equals(requestPuuid, ignoreCase = true)) {
                     _uiState.update { it.copy(session = refreshed) }
-                    return withContext(Dispatchers.IO) {
+                    val retry = withContext(Dispatchers.IO) {
                         try {
                             Result.success(block())
                         } catch (c: CancellationException) {
@@ -435,6 +600,16 @@ class MyValViewModel(application: Application) : AndroidViewModel(application) {
                             Result.failure(t)
                         }
                     }
+                    if (retry.exceptionOrNull() is FfiException.Unauthorized &&
+                        _uiState.value.session?.puuid.equals(requestPuuid, ignoreCase = true)
+                    ) {
+                        handleAuthExpired(requestPuuid, retry.exceptionOrNull()?.message)
+                    }
+                    return retry
+                } else if (_uiState.value.session?.puuid.equals(requestPuuid, ignoreCase = true) &&
+                    !_uiState.value.isSessionExpired
+                ) {
+                    handleAuthExpired(requestPuuid, err.message)
                 }
             }
             first
@@ -474,12 +649,20 @@ class MyValViewModel(application: Application) : AndroidViewModel(application) {
     fun onForegroundChanged(foregrounded: Boolean) {
         _uiState.update { it.copy(isAppForegrounded = foregrounded) }
         restartPollingLoopIfNeeded()
-        if (foregrounded &&
-            _uiState.value.selectedTab == AppTab.LOADOUT &&
-            _uiState.value.session != null &&
-            !_uiState.value.isLoadingLoadout
-        ) {
-            refreshLoadout(force = false)
+        if (foregrounded) {
+            val s = _uiState.value
+            if (s.session != null && !s.isSessionExpired) {
+                startProactiveRefreshLoop()
+                val rem = s.session.expiresAtEpochSecs - (System.currentTimeMillis() / 1000L)
+                if (rem <= 900L) {
+                    viewModelScope.launch { trySilentCookieRefresh(force = true) }
+                }
+                if (s.selectedTab == AppTab.LOADOUT && !s.isLoadingLoadout) {
+                    refreshLoadout(force = false)
+                }
+            }
+        } else {
+            proactiveRefreshJob?.cancel()
         }
     }
 
@@ -511,13 +694,16 @@ class MyValViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             _uiState.update { it.copy(showAccountsSheet = false) }
-            val refreshed = trySilentCookieRefresh()
+            val refreshed = trySilentCookieRefresh(force = true)
             if (refreshed != null && refreshed.puuid.equals(currentSession.puuid, ignoreCase = true)) {
                 val updatedAccounts = withContext(Dispatchers.IO) { sessionStore.loadVault().accounts }
                 _uiState.update {
                     it.copy(
                         session = refreshed,
                         savedAccounts = updatedAccounts,
+                        isSessionExpired = false,
+                        showSessionExpiredPopup = false,
+                        sessionExpiredMessage = null,
                         liveError = null,
                         storeError = null,
                         careerError = null,
@@ -529,8 +715,9 @@ class MyValViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 _uiState.update {
                     it.copy(
+                        showSessionExpiredPopup = false,
                         showLoginWebView = true,
-                        isAddingAnotherAccount = true,
+                        isAddingAnotherAccount = it.savedAccounts.size > 1,
                         authError = null,
                         actionBanner = "Sign in to refresh ${currentSession.riotId}",
                     )
@@ -571,31 +758,44 @@ class MyValViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 showLoginWebView = false,
                 isAddingAnotherAccount = false,
-                isSigningIn = false,
             )
         }
     }
 
     fun getRiotLoginUrl(): String = engine.getRiotLoginUrl()
 
-    fun completeLoginFromRedirect(redirectUrl: String, capturedCookies: String? = null) {
+    fun completeLoginFromRedirect(
+        redirectUrl: String,
+        capturedCookies: String? = null,
+        capturedUserAgent: String? = null,
+    ) {
         if (_uiState.value.isSigningIn) return
         viewModelScope.launch {
             _uiState.update { it.copy(isSigningIn = true, authError = null) }
             val previousPuuid = _uiState.value.session?.puuid
+            val resolvedUa = resolveFallbackUserAgent(capturedUserAgent)
             withContext(Dispatchers.IO) {
                 runCatching {
                     val summary = engine.completeAuthFromRedirectUrl(redirectUrl)
                     val exported = engine.exportSessionJson()
                     val vault = if (exported != null) {
-                        sessionStore.upsertAccount(summary, exported, capturedCookies, setActive = true)
+                        sessionStore.upsertAccount(
+                            summary = summary,
+                            sessionJson = exported,
+                            ssoCookies = capturedCookies,
+                            setActive = true,
+                            webUserAgent = resolvedUa,
+                        )
                     } else {
                         sessionStore.loadVault()
                     }
                     summary to vault.accounts
                 }
             }.onSuccess { (summary, accounts) ->
+                sessionGeneration++
+                expiredSessionPuuid = null
                 livePollingJob?.cancel()
+                SessionKeepAliveWorker.schedule(getApplication())
                 val switchedUser = previousPuuid == null || !previousPuuid.equals(summary.puuid, ignoreCase = true)
                 if (switchedUser) {
                     pregameFirstSeen = null
@@ -610,6 +810,9 @@ class MyValViewModel(application: Application) : AndroidViewModel(application) {
                         isSigningIn = false,
                         showLoginWebView = false,
                         isAddingAnotherAccount = false,
+                        isSessionExpired = false,
+                        showSessionExpiredPopup = false,
+                        sessionExpiredMessage = null,
                         storefront = if (switchedUser) null else state.storefront,
                         collectionSummary = if (switchedUser) null else state.collectionSummary,
                         ownedSkinUuids = if (switchedUser) emptySet() else state.ownedSkinUuids,
@@ -651,6 +854,7 @@ class MyValViewModel(application: Application) : AndroidViewModel(application) {
                         actionBanner = "Signed in as ${summary.riotId} (${summary.shard.uppercase()}) • ${accounts.size} account(s)",
                     )
                 }
+                startProactiveRefreshLoop()
                 refreshAllAuthenticatedData()
             }.onFailure { err ->
                 _uiState.update {
@@ -670,7 +874,10 @@ class MyValViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
+            sessionGeneration++
+            expiredSessionPuuid = null
             livePollingJob?.cancel()
+            proactiveRefreshJob?.cancel()
             val vault = withContext(Dispatchers.IO) { sessionStore.loadVault() }
             val record = vault.accounts.firstOrNull { it.puuid.equals(targetPuuid, ignoreCase = true) }
             if (record == null) {
@@ -688,6 +895,9 @@ class MyValViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     session = null,
                     showAccountsSheet = false,
+                    isSessionExpired = false,
+                    showSessionExpiredPopup = false,
+                    sessionExpiredMessage = null,
                     storefront = null,
                     collectionSummary = null,
                     ownedSkinUuids = emptySet(),
@@ -725,8 +935,11 @@ class MyValViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
 
-            val switchedSession = withContext(Dispatchers.IO) {
-                runCatching { engine.restoreSessionJson(record.sessionJson) }.getOrNull()
+            val (switchedSession, cachedStore, cachedCareer) = withContext(Dispatchers.IO) {
+                val restored = runCatching { engine.restoreSessionJson(record.sessionJson) }.getOrNull()
+                val st = if (restored != null) runCatching { engine.getCachedStorefront() }.getOrNull() else null
+                val ca = if (restored != null) runCatching { engine.getCachedCareer() }.getOrNull() else null
+                Triple(restored, st, ca)
             }
             if (switchedSession == null) {
                 _uiState.update {
@@ -743,17 +956,23 @@ class MyValViewModel(application: Application) : AndroidViewModel(application) {
 
             withContext(Dispatchers.IO) { sessionStore.setActivePuuid(record.puuid) }
             val nowEpochSecs = System.currentTimeMillis() / 1000L
-            val activeSummary = if (switchedSession.expiresAtEpochSecs <= nowEpochSecs + 300L) {
-                trySilentCookieRefresh(record) ?: switchedSession
+            val activeSummary = if (!record.needsReauth && switchedSession.expiresAtEpochSecs <= nowEpochSecs + 600L) {
+                trySilentCookieRefresh(targetRecord = record, force = true) ?: switchedSession
             } else {
                 switchedSession
             }
 
             val latestAccounts = withContext(Dispatchers.IO) { sessionStore.loadVault().accounts }
+            val stillNeedsReauth = latestAccounts
+                .firstOrNull { it.puuid.equals(record.puuid, ignoreCase = true) }
+                ?.needsReauth == true
+
             _uiState.update {
                 it.copy(
                     session = activeSummary,
                     savedAccounts = latestAccounts,
+                    storefront = cachedStore,
+                    career = cachedCareer,
                     liveState = LiveState.Idle(
                         message = "Checking game status...",
                         recommendedPollSecs = 10u,
@@ -761,7 +980,15 @@ class MyValViewModel(application: Application) : AndroidViewModel(application) {
                     actionBanner = "Switched to ${activeSummary.riotId} (${activeSummary.shard.uppercase()})",
                 )
             }
-            refreshAllAuthenticatedData()
+            if (stillNeedsReauth) {
+                handleAuthExpired(
+                    puuid = activeSummary.puuid,
+                    reason = "${activeSummary.riotId}'s Riot session expired. Sign in again to reconnect.",
+                )
+            } else {
+                startProactiveRefreshLoop()
+                refreshAllAuthenticatedData()
+            }
         }
     }
 
@@ -781,12 +1008,16 @@ class MyValViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
+            sessionGeneration++
+            expiredSessionPuuid = null
             livePollingJob?.cancel()
+            proactiveRefreshJob?.cancel()
             val fallbackRecord = updatedVault.activePuuid?.let { nextId ->
                 updatedVault.accounts.firstOrNull { it.puuid.equals(nextId, ignoreCase = true) }
             }
 
             if (fallbackRecord == null) {
+                SessionKeepAliveWorker.cancel(getApplication())
                 withContext(Dispatchers.IO) { engine.clearSession() }
                 clearBrowserAuthState()
                 clearAuthenticatedUiState(
@@ -803,7 +1034,11 @@ class MyValViewModel(application: Application) : AndroidViewModel(application) {
 
     fun signOut() {
         viewModelScope.launch {
+            sessionGeneration++
+            expiredSessionPuuid = null
             livePollingJob?.cancel()
+            proactiveRefreshJob?.cancel()
+            SessionKeepAliveWorker.cancel(getApplication())
             withContext(Dispatchers.IO) {
                 engine.clearSession()
                 sessionStore.clearAll()
@@ -840,6 +1075,9 @@ class MyValViewModel(application: Application) : AndroidViewModel(application) {
                 session = null,
                 savedAccounts = accounts,
                 showAccountsSheet = false,
+                isSessionExpired = false,
+                showSessionExpiredPopup = false,
+                sessionExpiredMessage = null,
                 storefront = null,
                 collectionSummary = null,
                 ownedSkinUuids = emptySet(),
@@ -986,9 +1224,15 @@ class MyValViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateSkinSearch(query: String, wishlistOnly: Boolean = _uiState.value.wishlistOnly) {
         _uiState.update { it.copy(skinQuery = query, wishlistOnly = wishlistOnly) }
-        viewModelScope.launch(Dispatchers.IO) {
-            val skins = runCatching { engine.searchSkins(query, wishlistOnly, 250u) }.getOrDefault(emptyList())
-            _uiState.update { it.copy(skins = skins) }
+        searchSkinsJob?.cancel()
+        searchSkinsJob = viewModelScope.launch {
+            val skins = withContext(Dispatchers.IO) {
+                runCatching { engine.searchSkins(query, wishlistOnly, 250u) }.getOrDefault(emptyList())
+            }
+            val current = _uiState.value
+            if (current.skinQuery == query && current.wishlistOnly == wishlistOnly) {
+                _uiState.update { it.copy(skins = skins) }
+            }
         }
     }
 
@@ -1216,9 +1460,14 @@ class MyValViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updatePlayerSearchQuery(query: String) {
         _uiState.update { it.copy(playerSearchQuery = query, riotIdLookupError = null) }
-        viewModelScope.launch(Dispatchers.IO) {
-            val found = runCatching { engine.searchKnownPlayers(query, 40u) }.getOrDefault(emptyList())
-            _uiState.update { it.copy(knownPlayers = found) }
+        searchPlayersJob?.cancel()
+        searchPlayersJob = viewModelScope.launch {
+            val found = withContext(Dispatchers.IO) {
+                runCatching { engine.searchKnownPlayers(query, 40u) }.getOrDefault(emptyList())
+            }
+            if (_uiState.value.playerSearchQuery == query) {
+                _uiState.update { it.copy(knownPlayers = found) }
+            }
         }
     }
 
@@ -1548,18 +1797,31 @@ class MyValViewModel(application: Application) : AndroidViewModel(application) {
     private fun restartPollingLoopIfNeeded() {
         livePollingJob?.cancel()
         val s = _uiState.value
-        if (!s.isAppForegrounded || s.selectedTab != AppTab.LIVE || s.session == null) {
+        if (!s.isAppForegrounded || s.selectedTab != AppTab.LIVE || s.session == null || s.isSessionExpired) {
             return
         }
         livePollingJob = viewModelScope.launch {
             while (isActive) {
                 val delayMs = pollLiveOnce()
+                if (_uiState.value.isSessionExpired) break
                 delay(delayMs)
             }
         }
     }
 
     fun manualPollLive() {
+        val state = _uiState.value
+        if (state.isSessionExpired) {
+            viewModelScope.launch {
+                val refreshed = trySilentCookieRefresh(force = true)
+                if (refreshed != null) {
+                    restartPollingLoopIfNeeded()
+                } else {
+                    _uiState.update { it.copy(showSessionExpiredPopup = true) }
+                }
+            }
+            return
+        }
         viewModelScope.launch { pollLiveOnce(isManual = true) }
     }
 
@@ -1617,22 +1879,16 @@ class MyValViewModel(application: Application) : AndroidViewModel(application) {
             }
         } catch (ex: FfiException.Unauthorized) {
             if (!_uiState.value.session?.puuid.equals(requestPuuid, ignoreCase = true)) return 10_000L
-            val refreshed = trySilentCookieRefresh()
+            val refreshed = trySilentCookieRefresh(force = true)
             if (refreshed != null && refreshed.puuid.equals(requestPuuid, ignoreCase = true)) {
                 _uiState.update { it.copy(session = refreshed, isPollingLive = false, liveError = null) }
                 return 2_000L
             }
-            _uiState.update {
-                it.copy(
-                    isPollingLive = false,
-                    liveError = null,
-                    liveState = LiveState.Idle(
-                        message = "Valorant Offline",
-                        recommendedPollSecs = 15u,
-                    ),
-                )
-            }
-            15_000L
+            handleAuthExpired(
+                puuid = requestPuuid,
+                reason = ex.message ?: "Your Riot session expired. Sign in again to reconnect.",
+            )
+            60_000L
         } catch (c: CancellationException) {
             if (isManual) _uiState.update { it.copy(isManualPollingLive = false) }
             throw c
@@ -2064,8 +2320,11 @@ class MyValViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun checkForUpdates(manual: Boolean = true) {
-        if (_uiState.value.isCheckingUpdate) return
-        viewModelScope.launch {
+        if (_uiState.value.isCheckingUpdate) {
+            if (!manual) return
+            updateCheckJob?.cancel()
+        }
+        updateCheckJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isCheckingUpdate = true,
@@ -2112,6 +2371,10 @@ class MyValViewModel(application: Application) : AndroidViewModel(application) {
 
     fun downloadAvailableUpdate() {
         val release = _uiState.value.availableUpdate ?: return
+        if (release.apkDownloadUrl.isNullOrBlank()) {
+            openAvailableReleasePage()
+            return
+        }
         if (_uiState.value.isDownloadingUpdate) return
 
         val appContext = getApplication<Application>()

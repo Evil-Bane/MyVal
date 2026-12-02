@@ -86,6 +86,7 @@ import com.myval.app.ui.components.AuthRequiredCard
 import com.myval.app.ui.components.InnerCardShape
 import com.myval.app.ui.components.LiveNetworkStatusBar
 import com.myval.app.ui.components.MyValPullToRefreshBox
+import com.myval.app.ui.components.SessionExpiredBanner
 import com.myval.app.ui.components.TacticalBadge
 import com.myval.app.ui.components.parseHexColor
 import com.myval.app.ui.components.tactileClickable
@@ -196,12 +197,61 @@ fun LoadoutScreen(
 
         val loadout = uiState.loadout
         if (loadout == null) {
-            ArsenalEmptyOrErrorState(
-                loadoutError = uiState.loadoutError,
-                isLoading = uiState.isLoadingLoadout,
-                onRetry = onRefreshLoadout,
-            )
+            if (uiState.isSessionExpired) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    SessionExpiredBanner(
+                        message = uiState.sessionExpiredMessage
+                            ?: "Your Riot session expired. Sign in again to manage your live Valorant Arsenal.",
+                        onOpenLogin = onOpenLogin,
+                        onOpenAccounts = onOpenAccounts.takeIf { uiState.savedAccounts.size > 1 },
+                    )
+                }
+            } else {
+                ArsenalEmptyOrErrorState(
+                    loadoutError = uiState.loadoutError,
+                    isLoading = uiState.isLoadingLoadout,
+                    onRetry = onRefreshLoadout,
+                )
+            }
             return
+        }
+
+        if (uiState.isSessionExpired) {
+            SessionExpiredBanner(
+                message = uiState.sessionExpiredMessage
+                    ?: "Riot session expired — showing cached Arsenal. Sign in again to equip skins or sync changes.",
+                onOpenLogin = onOpenLogin,
+                onOpenAccounts = onOpenAccounts.takeIf { uiState.savedAccounts.size > 1 },
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+        } else if (uiState.loadoutError != null && !uiState.isLoadingLoadout) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(ValRed.copy(alpha = 0.14f))
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = uiState.loadoutError,
+                    color = ValRed,
+                    fontSize = 12.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Button(
+                    onClick = onRefreshLoadout,
+                    colors = ButtonDefaults.buttonColors(containerColor = ValRed),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                    Text("Retry", fontSize = 11.sp)
+                }
+            }
         }
 
         ArsenalDivisionBar(
@@ -1707,7 +1757,12 @@ private fun WeaponSkinPickerDialog(
                                                     shape = CircleShape,
                                                 )
                                                 .clickable(enabled = isChromaOwned && !isChromaActive) {
-                                                    onSelectSkin(skin, chroma.uuid, null)
+                                                    val levelArg = if (isCurrent && !slot.levelUuid.isNullOrBlank()) {
+                                                        slot.levelUuid
+                                                    } else {
+                                                        null
+                                                    }
+                                                    onSelectSkin(skin, chroma.uuid, levelArg)
                                                 },
                                             contentAlignment = Alignment.Center,
                                         ) {

@@ -187,8 +187,8 @@
 
     <section class="hero">
       <div class="pill-row">
-        <span class="pill cyan" id="version-pill">v1.0.6 • Free APK</span>
-        <span class="pill gold">2D Replay, Heatmaps &amp; Daily Shop</span>
+        <span class="pill cyan" id="version-pill">v1.0.7 • Free APK</span>
+        <span class="pill gold">2D Replay, Match Tabs &amp; Daily Shop</span>
         <span class="pill green">Open Source • Zero Unfair Advantage</span>
         <span class="pill" id="downloads-pill" style="color:var(--red); border-color:rgba(255,70,85,.45); background:rgba(255,70,85,.10);">31+ APK Downloads</span>
       </div>
@@ -268,16 +268,16 @@
       </div>
       <div class="grid">
         <div class="card">
-          <h3><span class="dot" style="background:var(--cyan)"></span>2D Replay &amp; Tactical Heatmaps</h3>
-          <p>Watch rounds unfold at 0.7x/1x/2x speed with real weapon &amp; ability kill icons, FB/TRD tags, DUEL scoreboard records, and filterable Kills / Deaths / First Blood / Plant heatmaps.</p>
+          <h3><span class="dot" style="background:var(--cyan)"></span>2D Replay Player &amp; Match Analytics</h3>
+          <p>Collapsed-by-default 2D Replay &amp; Heatmap media player plus Scoreboard (Team-Based / Leaderboard + KAST%, DDΔ, Party Stacks), Performance (2K–Ace, Clutches, Q/E/C/X casts, Weapons), Head-to-Head Duels, and Rounds &amp; Economy tabs.</p>
         </div>
         <div class="card">
           <h3><span class="dot" style="background:var(--gold)"></span>Daily Shop, Night Market &amp; Vault</h3>
           <p>Check today's 4 store offers, live countdown timers, Night Market deals, skin wishlist notifications, and your account's estimated inventory value.</p>
         </div>
         <div class="card">
-          <h3><span class="dot" style="background:var(--red)"></span>Verified Stacks &amp; Live Ranks</h3>
-          <p>See every teammate and enemy's Rank, RR, Peak Rank, and strictly competitive last-5 Win/Loss dots — backed by live party &amp; match-details stack verification.</p>
+          <h3><span class="dot" style="background:var(--red)"></span>Verified Stacks, Ranks &amp; Map Stats</h3>
+          <p>See every player's Rank, RR, Peak Rank, Act Rank History, Map Win-Rates, and strictly competitive Oldest → Newest last-5 dots — backed by conflict-safe Union-Find stack detection &amp; background session keepalive.</p>
         </div>
         <div class="card">
           <h3><span class="dot" style="background:var(--green)"></span>Fair-Play Party, Hover &amp; Agent Lock</h3>
@@ -362,7 +362,7 @@
         }
 
         const data = releases.find(r => !r.draft && !r.prerelease) || releases[0];
-        const tag = data.tag_name || 'v1.0.6';
+        const tag = data.tag_name || 'v1.0.7';
         const apk = (data.assets || []).find(a => a.name && a.name.toLowerCase().endsWith('.apk'));
         const pill = document.getElementById('version-pill');
         const btn = document.getElementById('download-btn');

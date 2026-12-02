@@ -25,4 +25,5 @@ pub struct PlayerMmrSummary {
     pub recent_outcomes: Vec<i8>,
     /// Marks rows fetched with the competitiveupdates endpoint so legacy cached rows auto-heal.
     pub recent_results_loaded: bool,
+    pub act_history: Vec<crate::models::career::ActRankHistoryItem>,
 }

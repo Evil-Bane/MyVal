@@ -23,7 +23,7 @@ Verify before installing:
 sha256sum -c SHA256SUMS.txt
 
 # Windows PowerShell
-Get-FileHash MyVal-v1.0.5-arm64-v8a.apk -Algorithm SHA256
+Get-FileHash MyVal-v1.0.7-arm64-v8a.apk -Algorithm SHA256
 ```
 
 ## Reporting a Vulnerability

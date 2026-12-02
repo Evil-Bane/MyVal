@@ -99,6 +99,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -114,6 +115,7 @@ import com.myval.app.ui.components.GlossyElevatedBrush
 import com.myval.app.ui.components.InnerCardShape
 import com.myval.app.ui.components.LiveNetworkStatusBar
 import com.myval.app.ui.components.MyValPullToRefreshBox
+import com.myval.app.ui.components.SessionExpiredBanner
 import com.myval.app.ui.components.SharpCardShape
 import com.myval.app.ui.components.SharpChipShape
 import com.myval.app.ui.components.TacticalBadge
@@ -121,6 +123,7 @@ import com.myval.app.ui.components.FAIR_PLAY_LOCK_DELAY_SECS
 import com.myval.app.ui.components.fairPlayLockRemainingSecs
 import com.myval.app.ui.components.formatDuration
 import com.myval.app.ui.components.parseHexColor
+import com.myval.app.ui.components.resolveOrderedRecentOutcomes
 import com.myval.app.ui.components.stackBadgeColor
 import com.myval.app.ui.components.stackTintedCardBrush
 import com.myval.app.ui.components.tactileClickable
@@ -250,6 +253,8 @@ fun LiveHubScreen(
                             uiState = uiState,
                             shard = uiState.session.shard.uppercase(),
                             isPolling = uiState.isPollingLive,
+                            onOpenLogin = onOpenLogin,
+                            onOpenAccounts = onOpenAccounts,
                             onManualPoll = onManualPoll,
                             onOpenPlayerSearch = onOpenPlayerSearch,
                             onNavigateToTab = onNavigateToTab,
@@ -396,6 +401,8 @@ private fun IdleView(
     uiState: MyValUiState,
     shard: String,
     isPolling: Boolean,
+    onOpenLogin: () -> Unit,
+    onOpenAccounts: () -> Unit,
     onManualPoll: () -> Unit,
     onOpenPlayerSearch: () -> Unit,
     onNavigateToTab: (AppTab) -> Unit,
@@ -419,68 +426,77 @@ private fun IdleView(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // 1. Lightweight Live Telemetry Status Strip directly on the OLED canvas (no heavy outer card box)
+        // 1. Live Telemetry Status Strip or Session-Expired Warning Banner
         item {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 2.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(contentAlignment = Alignment.Center, modifier = Modifier.size(34.dp)) {
-                        Box(
-                            modifier = Modifier
-                                .size(26.dp)
-                                .scale(pulseScale)
-                                .background(ValCyan.copy(alpha = 0.16f), CircleShape),
-                        )
-                        Icon(
-                            imageVector = Icons.Default.Radar,
-                            contentDescription = null,
-                            tint = ValCyan,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Valorant Offline",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Black,
-                            color = TextPrimary,
-                        )
-                        Text(
-                            text = if (isPolling) {
-                                "Checking PC session..."
-                            } else {
-                                "Open Valorant on PC • $shard"
-                            },
-                            fontSize = 11.5.sp,
-                            color = ValCyan,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    OutlinedButton(
-                        onClick = onManualPoll,
-                        shape = InnerCardShape,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            if (uiState.isSessionExpired) {
+                SessionExpiredBanner(
+                    message = uiState.sessionExpiredMessage
+                        ?: "Your Riot session expired and could not be refreshed automatically. Sign in again to resume live lobby & rank tracking.",
+                    onOpenLogin = onOpenLogin,
+                    onOpenAccounts = onOpenAccounts.takeIf { uiState.savedAccounts.size > 1 },
+                )
+            } else {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 2.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Refresh,
-                            contentDescription = "Check now",
-                            tint = ValCyan,
-                            modifier = Modifier.size(15.dp),
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Check", color = ValCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.size(34.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .size(26.dp)
+                                    .scale(pulseScale)
+                                    .background(ValCyan.copy(alpha = 0.16f), CircleShape),
+                            )
+                            Icon(
+                                imageVector = Icons.Default.Radar,
+                                contentDescription = null,
+                                tint = ValCyan,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Valorant Offline",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Black,
+                                color = TextPrimary,
+                            )
+                            Text(
+                                text = if (isPolling) {
+                                    "Checking PC session..."
+                                } else {
+                                    "Open Valorant on PC • $shard"
+                                },
+                                fontSize = 11.5.sp,
+                                color = ValCyan,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        OutlinedButton(
+                            onClick = onManualPoll,
+                            shape = InnerCardShape,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "Check now",
+                                tint = ValCyan,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Check", color = ValCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
                     }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    HorizontalDivider(thickness = 0.6.dp, color = SurfaceStroke.copy(alpha = 0.7f))
                 }
-                Spacer(modifier = Modifier.height(6.dp))
-                HorizontalDivider(thickness = 0.6.dp, color = SurfaceStroke.copy(alpha = 0.7f))
             }
         }
 
@@ -1553,7 +1569,7 @@ private fun PreGameView(
                                 Spacer(modifier = Modifier.height(3.dp))
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Row(
@@ -1575,7 +1591,9 @@ private fun PreGameView(
                                         color = TextMuted,
                                         fontSize = 10.sp,
                                         maxLines = 1,
-                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                        textAlign = TextAlign.End,
+                                        modifier = Modifier.weight(1f),
                                     )
                                 }
                             }
@@ -1952,7 +1970,7 @@ private fun CoreGameView(
 
     val subtitleText = remember(snapshot) {
         buildList {
-            add(snapshot.queueId.uppercase())
+            add(formatQueueLabel(snapshot.queueId).uppercase())
             if (snapshot.serverName.isNotBlank()) add(snapshot.serverName.uppercase())
             if (snapshot.myStartingSide.isNotBlank()) add("STARTED ${snapshot.myStartingSide.uppercase()}")
             if (snapshot.serverName.isBlank() && snapshot.myStartingSide.isBlank()) {
@@ -2436,13 +2454,18 @@ private fun LivePlayerQuickInspectDialog(
                                 color = tierColor,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                             Text(
                                 text = "Peak: ${player.peakRank.tierName}",
                                 color = TextSecondary,
                                 fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
+                        Spacer(modifier = Modifier.width(8.dp))
                         RecentFormDots(
                             outcomes = player.recentOutcomes,
                             fallbackWins = player.recentResults,
@@ -2665,21 +2688,21 @@ private fun ScoutedPlayerCard(
                     Spacer(modifier = Modifier.height(3.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            RecentFormDots(
-                                outcomes = player.recentOutcomes,
-                                fallbackWins = player.recentResults,
-                            )
-                        }
+                        RecentFormDots(
+                            outcomes = player.recentOutcomes,
+                            fallbackWins = player.recentResults,
+                        )
                         Text(
                             text = "Peak: ${player.peakRank.tierName}",
                             color = TextMuted,
                             fontSize = 10.sp,
                             maxLines = 1,
-                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.End,
+                            modifier = Modifier.weight(1f),
                         )
                     }
                 }
@@ -2726,16 +2749,18 @@ private fun ScoutedPlayerCard(
     }
 }
 
+/**
+ * Renders up to 5 recent ranked results chronologically from Oldest (left) -> Newest (right),
+ * highlighting the rightmost (most recent) square with a crisp outline.
+ */
 @Composable
 private fun RecentFormDots(
     outcomes: List<Byte>,
     fallbackWins: List<Boolean> = emptyList(),
     compact: Boolean = false,
 ) {
-    val resolved: List<Int> = when {
-        outcomes.isNotEmpty() -> outcomes.take(5).map { it.toInt() }
-        fallbackWins.isNotEmpty() -> fallbackWins.take(5).map { if (it) 1 else -1 }
-        else -> emptyList()
+    val resolved = remember(outcomes, fallbackWins) {
+        resolveOrderedRecentOutcomes(outcomes = outcomes, fallbackWins = fallbackWins, maxCount = 5)
     }
     if (resolved.isEmpty()) return
 
@@ -2753,16 +2778,24 @@ private fun RecentFormDots(
         horizontalArrangement = Arrangement.spacedBy(dotGap),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        resolved.forEach { result ->
+        resolved.forEachIndexed { idx, result ->
             val dotColor = when {
                 result > 0 -> ValWinGreen
                 result < 0 -> ValLossRed
                 else -> ValDrawSlate
             }
+            val isNewest = idx == resolved.lastIndex
             Box(
                 modifier = Modifier
-                    .size(dotSize)
-                    .background(dotColor, RoundedCornerShape(2.dp)),
+                    .size(if (isNewest && !compact) dotSize + 1.dp else dotSize)
+                    .background(dotColor, RoundedCornerShape(2.dp))
+                    .then(
+                        if (isNewest) {
+                            Modifier.border(0.8.dp, TextPrimary.copy(alpha = 0.85f), RoundedCornerShape(2.dp))
+                        } else {
+                            Modifier
+                        },
+                    ),
             )
         }
     }

@@ -328,6 +328,24 @@ impl From<cm::auth::RiotSession> for SessionSummary {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct RefreshedSessionBundle {
+    pub session: SessionSummary,
+    pub session_json: String,
+    pub merged_cookies: String,
+}
+
+impl From<cm::auth::RefreshedSessionBundle> for RefreshedSessionBundle {
+    fn from(b: cm::auth::RefreshedSessionBundle) -> Self {
+        let session_json = myval_core::auth::serialize_session_json(&b.session);
+        Self {
+            session: b.session.into(),
+            session_json,
+            merged_cookies: b.merged_cookies,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct Wallet {
     pub vp: i64,
     pub radianite: i64,
@@ -1056,6 +1074,7 @@ pub struct CompetitiveMatchUpdate {
     pub rr_after: i32,
     pub rr_delta: i32,
     pub won: bool,
+    pub is_draw: bool,
 }
 
 impl From<cm::career::CompetitiveMatchUpdate> for CompetitiveMatchUpdate {
@@ -1071,6 +1090,59 @@ impl From<cm::career::CompetitiveMatchUpdate> for CompetitiveMatchUpdate {
             rr_after: v.rr_after,
             rr_delta: v.rr_delta,
             won: v.won,
+            is_draw: v.is_draw,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct MapPerformanceStat {
+    pub map_name: String,
+    pub map_splash: Option<String>,
+    pub matches_played: u32,
+    pub wins: u32,
+    pub win_rate_percent: f64,
+    pub avg_acs: f64,
+    pub kd_ratio: f64,
+    pub kast_percent: f64,
+}
+
+impl From<cm::career::MapPerformanceStat> for MapPerformanceStat {
+    fn from(v: cm::career::MapPerformanceStat) -> Self {
+        Self {
+            map_name: v.map_name,
+            map_splash: v.map_splash,
+            matches_played: v.matches_played,
+            wins: v.wins,
+            win_rate_percent: v.win_rate_percent,
+            avg_acs: v.avg_acs,
+            kd_ratio: v.kd_ratio,
+            kast_percent: v.kast_percent,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ActRankHistoryItem {
+    pub season_name: String,
+    pub tier_name: String,
+    pub tier_color: String,
+    pub tier_icon: Option<String>,
+    pub wins: u32,
+    pub games_played: u32,
+    pub leaderboard_rank: Option<u32>,
+}
+
+impl From<cm::career::ActRankHistoryItem> for ActRankHistoryItem {
+    fn from(v: cm::career::ActRankHistoryItem) -> Self {
+        Self {
+            season_name: v.season_name,
+            tier_name: v.tier_name,
+            tier_color: v.tier_color,
+            tier_icon: v.tier_icon,
+            wins: v.wins,
+            games_played: v.games_played,
+            leaderboard_rank: v.leaderboard_rank,
         }
     }
 }
@@ -1138,6 +1210,7 @@ pub struct MatchHistoryItem {
     pub my_team_rounds: i32,
     pub enemy_team_rounds: i32,
     pub won: bool,
+    pub is_draw: bool,
     pub my_agent_name: String,
     pub my_agent_icon: Option<String>,
     pub my_kills: i32,
@@ -1146,6 +1219,10 @@ pub struct MatchHistoryItem {
     pub my_acs: i32,
     pub my_hs_percent: f64,
     pub my_adr: i32,
+    pub kast_percent: f64,
+    pub damage_delta_per_round: i32,
+    pub party_size: u32,
+    pub party_label: Option<String>,
     pub rr_delta: Option<i32>,
 }
 
@@ -1161,6 +1238,7 @@ impl From<cm::career::MatchHistoryItem> for MatchHistoryItem {
             my_team_rounds: v.my_team_rounds,
             enemy_team_rounds: v.enemy_team_rounds,
             won: v.won,
+            is_draw: v.is_draw,
             my_agent_name: v.my_agent_name,
             my_agent_icon: v.my_agent_icon,
             my_kills: v.my_kills,
@@ -1169,7 +1247,82 @@ impl From<cm::career::MatchHistoryItem> for MatchHistoryItem {
             my_acs: v.my_acs,
             my_hs_percent: v.my_hs_percent,
             my_adr: v.my_adr,
+            kast_percent: v.kast_percent,
+            damage_delta_per_round: v.damage_delta_per_round,
+            party_size: v.party_size,
+            party_label: v.party_label,
             rr_delta: v.rr_delta,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct MatchPartyBadge {
+    pub group_id: String,
+    pub label: String,
+    pub team_id: String,
+    pub member_names: Vec<String>,
+}
+
+impl From<cm::career::MatchPartyBadge> for MatchPartyBadge {
+    fn from(v: cm::career::MatchPartyBadge) -> Self {
+        Self {
+            group_id: v.group_id,
+            label: v.label,
+            team_id: v.team_id,
+            member_names: v.member_names,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PlayerDuelRecord {
+    pub opponent_puuid: String,
+    pub opponent_name: String,
+    pub opponent_agent: String,
+    pub opponent_agent_icon: Option<String>,
+    pub party_label: Option<String>,
+    pub kills: i32,
+    pub deaths: i32,
+    pub assists: i32,
+    pub damage_dealt: i32,
+    pub damage_taken: i32,
+    pub first_kills: i32,
+    pub first_deaths: i32,
+}
+
+impl From<cm::career::PlayerDuelRecord> for PlayerDuelRecord {
+    fn from(v: cm::career::PlayerDuelRecord) -> Self {
+        Self {
+            opponent_puuid: v.opponent_puuid,
+            opponent_name: v.opponent_name,
+            opponent_agent: v.opponent_agent,
+            opponent_agent_icon: v.opponent_agent_icon,
+            party_label: v.party_label,
+            kills: v.kills,
+            deaths: v.deaths,
+            assists: v.assists,
+            damage_dealt: v.damage_dealt,
+            damage_taken: v.damage_taken,
+            first_kills: v.first_kills,
+            first_deaths: v.first_deaths,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct MatchWeaponStat {
+    pub weapon_name: String,
+    pub weapon_icon: Option<String>,
+    pub kills: u32,
+}
+
+impl From<cm::career::MatchWeaponStat> for MatchWeaponStat {
+    fn from(v: cm::career::MatchWeaponStat) -> Self {
+        Self {
+            weapon_name: v.weapon_name,
+            weapon_icon: v.weapon_icon,
+            kills: v.kills,
         }
     }
 }
@@ -1231,6 +1384,8 @@ pub struct CareerSnapshot {
     pub rr_trend: Vec<CompetitiveMatchUpdate>,
     pub recent_matches: Vec<MatchHistoryItem>,
     pub agent_stats: Vec<AgentPerformanceStat>,
+    pub map_stats: Vec<MapPerformanceStat>,
+    pub act_history: Vec<ActRankHistoryItem>,
     pub contract: ContractProgressSnapshot,
     pub penalties: Vec<AccountPenalty>,
     pub missions: Vec<MissionProgress>,
@@ -1252,6 +1407,8 @@ impl From<cm::career::CareerSnapshot> for CareerSnapshot {
             rr_trend: v.rr_trend.into_iter().map(Into::into).collect(),
             recent_matches: v.recent_matches.into_iter().map(Into::into).collect(),
             agent_stats: v.agent_stats.into_iter().map(Into::into).collect(),
+            map_stats: v.map_stats.into_iter().map(Into::into).collect(),
+            act_history: v.act_history.into_iter().map(Into::into).collect(),
             contract: v.contract.into(),
             penalties: v.penalties.into_iter().map(Into::into).collect(),
             missions: v.missions.into_iter().map(Into::into).collect(),
@@ -1269,13 +1426,36 @@ pub struct ScoreboardPlayer {
     pub agent_icon: Option<String>,
     pub rank_name: String,
     pub rank_color: String,
+    pub party_group_id: Option<String>,
+    pub party_group_label: Option<String>,
+    pub party_group_size: u32,
     pub kills: i32,
     pub deaths: i32,
     pub assists: i32,
     pub acs: i32,
     pub adr: i32,
     pub hs_percent: f64,
+    pub kast_percent: f64,
+    pub damage_dealt: i32,
+    pub damage_taken: i32,
+    pub damage_delta_per_round: i32,
     pub first_bloods: i32,
+    pub first_deaths: i32,
+    pub multikills_2k: u32,
+    pub multikills_3k: u32,
+    pub multikills_4k: u32,
+    pub aces: u32,
+    pub clutches_won: u32,
+    pub clutches_attempts: u32,
+    pub plants: u32,
+    pub defuses: u32,
+    pub top_weapon_name: String,
+    pub top_weapon_kills: u32,
+    pub ability_casts_total: u32,
+    pub grenade_casts: u32,
+    pub ability1_casts: u32,
+    pub ability2_casts: u32,
+    pub ultimate_casts: u32,
 }
 
 impl From<cm::career::ScoreboardPlayer> for ScoreboardPlayer {
@@ -1289,13 +1469,36 @@ impl From<cm::career::ScoreboardPlayer> for ScoreboardPlayer {
             agent_icon: v.agent_icon,
             rank_name: v.rank_name,
             rank_color: v.rank_color,
+            party_group_id: v.party_group_id,
+            party_group_label: v.party_group_label,
+            party_group_size: v.party_group_size,
             kills: v.kills,
             deaths: v.deaths,
             assists: v.assists,
             acs: v.acs,
             adr: v.adr,
             hs_percent: v.hs_percent,
+            kast_percent: v.kast_percent,
+            damage_dealt: v.damage_dealt,
+            damage_taken: v.damage_taken,
+            damage_delta_per_round: v.damage_delta_per_round,
             first_bloods: v.first_bloods,
+            first_deaths: v.first_deaths,
+            multikills_2k: v.multikills_2k,
+            multikills_3k: v.multikills_3k,
+            multikills_4k: v.multikills_4k,
+            aces: v.aces,
+            clutches_won: v.clutches_won,
+            clutches_attempts: v.clutches_attempts,
+            plants: v.plants,
+            defuses: v.defuses,
+            top_weapon_name: v.top_weapon_name,
+            top_weapon_kills: v.top_weapon_kills,
+            ability_casts_total: v.ability_casts_total,
+            grenade_casts: v.grenade_casts,
+            ability1_casts: v.ability1_casts,
+            ability2_casts: v.ability2_casts,
+            ultimate_casts: v.ultimate_casts,
         }
     }
 }
@@ -1375,6 +1578,11 @@ pub struct RoundReplayData {
     pub round_num: u32,
     pub winning_team: String,
     pub end_type: String,
+    pub ceremony: String,
+    pub my_team_loadout_value: i32,
+    pub enemy_team_loadout_value: i32,
+    pub my_team_buy_type: String,
+    pub enemy_team_buy_type: String,
     pub plant_time_secs: Option<f64>,
     pub plant_site: Option<String>,
     pub planter_name: Option<String>,
@@ -1395,6 +1603,11 @@ impl From<cm::career::RoundReplayData> for RoundReplayData {
             round_num: v.round_num,
             winning_team: v.winning_team,
             end_type: v.end_type,
+            ceremony: v.ceremony,
+            my_team_loadout_value: v.my_team_loadout_value,
+            enemy_team_loadout_value: v.enemy_team_loadout_value,
+            my_team_buy_type: v.my_team_buy_type,
+            enemy_team_buy_type: v.enemy_team_buy_type,
             plant_time_secs: v.plant_time_secs,
             plant_site: v.plant_site,
             planter_name: v.planter_name,
@@ -1424,8 +1637,12 @@ pub struct MatchDetailSnapshot {
     pub my_team_score: i32,
     pub enemy_team_score: i32,
     pub won: bool,
+    pub my_party_label: Option<String>,
+    pub party_groups: Vec<MatchPartyBadge>,
     pub scoreboard: Vec<ScoreboardPlayer>,
     pub rounds: Vec<RoundReplayData>,
+    pub duels: Vec<PlayerDuelRecord>,
+    pub weapon_stats: Vec<MatchWeaponStat>,
 }
 
 impl From<cm::career::MatchDetailSnapshot> for MatchDetailSnapshot {
@@ -1442,8 +1659,12 @@ impl From<cm::career::MatchDetailSnapshot> for MatchDetailSnapshot {
             my_team_score: v.my_team_score,
             enemy_team_score: v.enemy_team_score,
             won: v.won,
+            my_party_label: v.my_party_label,
+            party_groups: v.party_groups.into_iter().map(Into::into).collect(),
             scoreboard: v.scoreboard.into_iter().map(Into::into).collect(),
             rounds: v.rounds.into_iter().map(Into::into).collect(),
+            duels: v.duels.into_iter().map(Into::into).collect(),
+            weapon_stats: v.weapon_stats.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -1492,6 +1713,8 @@ pub struct PlayerProfileSnapshot {
     pub current_streak_label: String,
     pub rr_trend: Vec<CompetitiveMatchUpdate>,
     pub agent_stats: Vec<AgentPerformanceStat>,
+    pub map_stats: Vec<MapPerformanceStat>,
+    pub act_history: Vec<ActRankHistoryItem>,
     pub recent_matches: Vec<MatchHistoryItem>,
 }
 
@@ -1523,6 +1746,8 @@ impl From<cm::career::PlayerProfileSnapshot> for PlayerProfileSnapshot {
             current_streak_label: v.current_streak_label,
             rr_trend: v.rr_trend.into_iter().map(Into::into).collect(),
             agent_stats: v.agent_stats.into_iter().map(Into::into).collect(),
+            map_stats: v.map_stats.into_iter().map(Into::into).collect(),
+            act_history: v.act_history.into_iter().map(Into::into).collect(),
             recent_matches: v.recent_matches.into_iter().map(Into::into).collect(),
         }
     }
@@ -1593,6 +1818,39 @@ impl MyValEngine {
             core.refresh_session_from_cookie(&cookie_header)
                 .await
                 .map(Into::into)
+        })
+        .await
+    }
+
+    pub async fn refresh_session_with_cookies(
+        &self,
+        cookie_header: String,
+        user_agent: Option<String>,
+    ) -> Result<RefreshedSessionBundle, FfiError> {
+        self.run_on_tokio(move |core| async move {
+            core.refresh_session_with_cookies(&cookie_header, user_agent.as_deref())
+                .await
+                .map(Into::into)
+        })
+        .await
+    }
+
+    pub async fn refresh_session_stateless(
+        &self,
+        cookie_header: String,
+        user_agent: Option<String>,
+        fallback_region: Option<String>,
+        fallback_shard: Option<String>,
+    ) -> Result<RefreshedSessionBundle, FfiError> {
+        self.run_on_tokio(move |core| async move {
+            core.refresh_session_stateless(
+                &cookie_header,
+                user_agent.as_deref(),
+                fallback_region,
+                fallback_shard,
+            )
+            .await
+            .map(Into::into)
         })
         .await
     }

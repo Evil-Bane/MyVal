@@ -16,6 +16,33 @@ struct RiotErrorPayload {
     message: String,
 }
 
+pub fn is_unauthorized_riot_error(status: u16, body: &str) -> bool {
+    if status == 401 {
+        return true;
+    }
+    if status == 400 || status == 403 {
+        if let Ok(parsed) = serde_json::from_str::<RiotErrorPayload>(body) {
+            let code = parsed.error_code.trim().to_uppercase();
+            if matches!(
+                code.as_str(),
+                "BAD_CLAIMS" | "UNAUTHORIZED" | "TOKEN_EXPIRED" | "INVALID_TOKEN"
+            ) {
+                return true;
+            }
+        }
+        let lower = body.to_lowercase();
+        if lower.contains("bad_claims")
+            || lower.contains("failure validating/parsing token")
+            || lower.contains("token expired")
+            || lower.contains("token_expired")
+            || lower.contains("invalid_token")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn format_riot_api_error(status: u16, url_path: &str, body: &str) -> String {
     if let Ok(parsed) = serde_json::from_str::<RiotErrorPayload>(body) {
         let code = parsed.error_code.trim().to_uppercase();
@@ -158,6 +185,11 @@ impl RateLimiter {
                 }
                 if !resp.status().is_success() {
                     let text = resp.text().await.unwrap_or_default();
+                    if is_unauthorized_riot_error(status, &text) {
+                        return RateAttempt::Done(Err(MyValError::Unauthorized(
+                            format_riot_api_error(status, &url_str, &text),
+                        )));
+                    }
                     return RateAttempt::Done(Err(MyValError::Api {
                         status,
                         message: format_riot_api_error(status, &url_str, &text),
@@ -206,6 +238,11 @@ impl RateLimiter {
                 }
                 if !resp.status().is_success() {
                     let text = resp.text().await.unwrap_or_default();
+                    if is_unauthorized_riot_error(status, &text) {
+                        return RateAttempt::Done(Err(MyValError::Unauthorized(
+                            format_riot_api_error(status, &url_str, &text),
+                        )));
+                    }
                     return RateAttempt::Done(Err(MyValError::Api {
                         status,
                         message: format_riot_api_error(status, &url_str, &text),

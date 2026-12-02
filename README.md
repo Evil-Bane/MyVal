@@ -46,17 +46,21 @@
 
 ## Why Valorant Players Love MyVal
 
-### 1. 2D Kill-by-Kill Minimap Replay & Filtered Heatmaps (Mobile Exclusive)
-- **Relive Every Clutch Round:** Scrub through every kill, Spike plant, defuse, and player rotation on the tactical minimap with **`0.7x` / `1x` / `2x` playback**, live killer/victim highlights, sight cones, **`FB` (First Blood) & `TRD` (Trade) badges**, and **real weapon & ability kill-feed silhouettes**.
-- **Filtered Tactical Heatmaps & `DUEL` Stats:** Switch into **Heatmap** mode to filter **Kills, Deaths, First Bloods, or Plants** across **All Rounds / 1st Half / 2nd Half** and **All Players / Allies / Enemies / Individual Agents**, plus per-match **`DUEL X-Y`** records on the scoreboard.
+### 1. Collapsible 2D Minimap Replay, Heatmaps & Tabbed Match Reports
+- **On-Demand 2D Replay Media Player:** Match reports open fast cleanly without blocking your scoreboard — tap **Replay** or **Heatmap** on the compact media bar whenever you want step-by-step **`0.7x` / `1x` / `2x` playback**, sight cones, killer/victim rings, Spike plants, **`FB` / `TRD` badges**, and **real weapon & ability kill-feed silhouettes**.
+- **Tracker-Grade Tabbed Match Analytics:**
+  - **Scoreboard:** Toggle between **Team-Based** (Allies vs Enemies) and **Combined Leaderboard**, sort by **ACS, K/D, ADR, KAST%, DDΔ, or FK**, and spot verified **Duo/Trio/5-Stack party badges** and **`DUEL X-Y`** records.
+  - **Performance:** Inspect **`2K / 3K / 4K / Ace`**, **`1vX` Clutches**, **Plants/Defuses**, **`Q / E / C / X` Ability Casts**, Damage Out/In, and **Weapon Kill Breakdowns** for any player in the match.
+  - **Head-to-Head & Rounds/Econ:** Direct opponent duel matrix plus round-by-round Buy types, Loadout credit comparisons, ceremonies (`ACE`, `FLAWLESS`, `THRIFTY`), and 1-tap **Replay** jump per round.
+- **Career Map Win-Rates & Act History:** Track per-map Win Rate, KD, ACS, KAST%, and seasonal Act Rank history strips directly on Career and Scouted Player profiles.
 
 ### 2. Daily Shop, Night Market &amp; Account Value — From Bed
 - **Skip Turning On Your PC:** Check all 4 Daily Store offers, live reset timer, and Night Market cards straight from your phone with drag-down **pull-to-refresh**.
 - **Total Vault Value &amp; Wishlist:** Track how many skins you own, see your estimated account VP / dollar value, and star skins for your wishlist.
 
-### 3. Live Lobby Rank Scout &amp; Verified Premade Stack Detector
-- **Know Who You're Fighting Before Round 1:** View current Rank, RR, Peak Rank, and strictly competitive **last 5 match dots (Win / Loss / Draw)** for all 10 players in Agent Select and In-Game.
-- **Verified Stacks &amp; Skins Instantly:** Combines GLZ live-party polling and `match-details` `partyId` checks to flag verified **Duos, Trios, and 5-Stacks** cleanly without false-positive solo pairings, and lets you tap any player to inspect equipped skins.
+### 3. Live Lobby Rank Scout, Oldest→Newest Dots &amp; Session Keepalive
+- **Know Who You're Fighting Before Round 1:** View current Rank, RR, Peak Rank, and strictly competitive **last 5 match dots (`Oldest → Newest` left-to-right; Win / Loss / Draw)** for all 10 players in Agent Select and In-Game.
+- **Verified Stacks &amp; Longer-Lived Sessions:** Combines GLZ live-party polling and `match-details` `partyId` checks to flag verified **Duos, Trios, and 5-Stacks** cleanly without transitive/solo false positives, plus periodic background token keepalive and an explicit **Riot Session Expired** alert card/popup when re-login is needed.
 - **Fair-Play Remote Party, Hover &amp; Agent Lock (Anti-Instalock):** Toggle Ready, queue up, switch modes, and share/join party codes — while both **Remote Agent Hover &amp; Lock enforce an explicit 15-second fair-play wait** (`Wait Xs before hovering/locking`) so instant picking or locking for any unfair advantage is strictly disabled.
 
 ### 4. Remote Skin Swapper, Presets &amp; Explorer
@@ -77,7 +81,7 @@
 ## Install in 20 Seconds
 
 ### Option 1 — Direct APK Download (Recommended)
-1. Download `MyVal-v1.0.6-arm64-v8a.apk` from [**Latest Releases**](https://github.com/Evil-Bane/MyVal/releases/latest) (or via [evil-bane.github.io/MyVal](https://evil-bane.github.io/MyVal/)).
+1. Download `MyVal-v1.0.7-arm64-v8a.apk` from [**Latest Releases**](https://github.com/Evil-Bane/MyVal/releases/latest) (or via [evil-bane.github.io/MyVal](https://evil-bane.github.io/MyVal/)).
 2. Tap the downloaded APK on Android to install.
 3. **Seamless 1-Tap Updates:** Future releases show up inside the app so you can update cleanly in 1 tap.
 

@@ -23,13 +23,13 @@ use crate::models::live::{
 };
 use crate::models::mmr::PlayerMmrSummary;
 use crate::pd::{
-    build_rank_info, fetch_names_batched, fetch_player_mmr, fetch_recent_match_ids,
+    build_rank_info, fetch_names_batched, fetch_player_mmr_ext, fetch_recent_match_ids_ext,
 };
 use crate::rate_limit::RateLimiter;
 
 const SKIN_SOCKET_UUID: &str = "bcef87d6-209b-46c6-8b19-fbe40bd95abc";
-const SKIN_LEVEL_SOCKET_UUID: &str = "e7c63390-eda7-46e0-bb7a-a6abdacd2433";
-const SKIN_CHROMA_SOCKET_UUID: &str = "3ad1b2b2-acdb-4524-852f-954a77ddae05";
+const SKIN_LEVEL_SOCKET_UUID: &str = crate::pd::ITEM_TYPE_SKIN_LEVEL;
+const SKIN_CHROMA_SOCKET_UUID: &str = crate::pd::ITEM_TYPE_SKIN_CHROMA;
 
 // Valorant top 3 content tiers (Premium = Purple/Magenta, Exclusive = Orange/Gold & Limited Editions, Ultra = Gold)
 pub const TIER_PREMIUM_UUID: &str = "60bca009-4182-7998-dee7-b8a2558dc369";
@@ -353,10 +353,14 @@ pub fn detect_party_groups(
 
     let mut pair_shared_counts: HashMap<(usize, usize), u32> = HashMap::new();
 
+    let mut candidate_edges: Vec<(bool, bool, u32, usize, usize)> = Vec::new();
+    let mut conflict_pairs: HashSet<(usize, usize)> = HashSet::new();
+
     for i in 0..n {
         for j in (i + 1)..n {
             // Never group across opposing teams
             if !players[i].1.eq_ignore_ascii_case(&players[j].1) {
+                conflict_pairs.insert((i, j));
                 continue;
             }
 
@@ -367,6 +371,7 @@ pub fn detect_party_groups(
                 let i_in_live = live_party_puuids.contains(&puuid_i);
                 let j_in_live = live_party_puuids.contains(&puuid_j);
                 if i_in_live != j_in_live {
+                    conflict_pairs.insert((i, j));
                     continue;
                 }
                 i_in_live && j_in_live
@@ -378,6 +383,8 @@ pub fn detect_party_groups(
             let hist_j = &cleaned_history[j];
             let mut confirmed_shared_count = 0u32;
             let mut latest_confirmed = false;
+            let mut latest_together_pos = usize::MAX;
+            let mut latest_conflict_pos = usize::MAX;
 
             if !hist_i.is_empty() && !hist_j.is_empty() {
                 let set_j: HashSet<&str> = hist_j.iter().map(|s| s.as_str()).collect();
@@ -399,17 +406,58 @@ pub fn detect_party_groups(
                     };
                     if pid_i.eq_ignore_ascii_case(pid_j) {
                         confirmed_shared_count += 1;
+                        latest_together_pos = latest_together_pos.min(pos_i);
                         if pos_i == 0 && hist_j[0] == *mid {
                             latest_confirmed = true;
                         }
+                    } else {
+                        latest_conflict_pos = latest_conflict_pos.min(pos_i);
                     }
                 }
             }
 
-            if both_in_live_party || confirmed_shared_count >= 2 || latest_confirmed {
-                union(&mut parent, i, j);
-                pair_shared_counts.insert((i, j), confirmed_shared_count.max(1));
+            if !both_in_live_party && latest_conflict_pos < latest_together_pos {
+                // In their most recent shared non-custom game they had different party IDs.
+                conflict_pairs.insert((i, j));
+                continue;
             }
+
+            if both_in_live_party || confirmed_shared_count >= 2 || latest_confirmed {
+                candidate_edges.push((
+                    both_in_live_party,
+                    latest_confirmed,
+                    confirmed_shared_count.max(1),
+                    i,
+                    j,
+                ));
+            }
+        }
+    }
+
+    // Apply strongest edges first and reject transitive merges that violate any pair conflict.
+    candidate_edges.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+
+    for (both_live, _, weight, i, j) in candidate_edges {
+        let ra = find(&mut parent, i);
+        let rb = find(&mut parent, j);
+        if ra == rb {
+            continue;
+        }
+        let has_conflict = !both_live
+            && (0..n).any(|u| {
+                find(&mut parent, u) == ra
+                    && (0..n).any(|v| {
+                        find(&mut parent, v) == rb
+                            && conflict_pairs.contains(&(u.min(v), u.max(v)))
+                    })
+            });
+        if !has_conflict {
+            union(&mut parent, ra, rb);
+            pair_shared_counts.insert((i, j), weight);
         }
     }
 
@@ -1341,6 +1389,21 @@ pub async fn build_pregame_snapshot(
     match_id: String,
     pg_match: RawPreGameMatchResp,
 ) -> PreGameSnapshot {
+    try_build_pregame_snapshot(http, limiter, cache, session, headers, match_id, pg_match, false)
+        .await
+        .unwrap_or_default()
+}
+
+pub async fn try_build_pregame_snapshot(
+    http: &reqwest::Client,
+    limiter: &RateLimiter,
+    cache: &LocalCache,
+    session: &RiotSession,
+    headers: &HeaderMap,
+    match_id: String,
+    pg_match: RawPreGameMatchResp,
+    force_refresh_stats: bool,
+) -> Result<PreGameSnapshot, MyValError> {
     let ally_team_id = pg_match
         .ally_team
         .as_ref()
@@ -1366,6 +1429,7 @@ pub async fn build_pregame_snapshot(
 
     let mmr_map: Mutex<HashMap<String, PlayerMmrSummary>> = Mutex::new(HashMap::new());
     let history_map: Mutex<HashMap<String, Vec<String>>> = Mutex::new(HashMap::new());
+    let auth_err: Mutex<Option<MyValError>> = Mutex::new(None);
     let (mut names, pg_loadouts_res, my_live_party_puuids, _) = tokio::join!(
         fetch_names_batched(http, limiter, cache, &session.shard, headers, &puuids),
         get_pregame_loadouts(http, limiter, session, headers, &match_id),
@@ -1374,19 +1438,47 @@ pub async fn build_pregame_snapshot(
             let tasks = puuids.iter().map(|puuid| {
                 let mmr_ref = &mmr_map;
                 let hist_ref = &history_map;
+                let auth_ref = &auth_err;
                 let hdr = headers.clone();
                 async move {
-                    let (mmr, hist) = tokio::join!(
-                        fetch_player_mmr(http, limiter, cache, &session.shard, &hdr, puuid),
-                        fetch_recent_match_ids(http, limiter, cache, &session.shard, &hdr, puuid, 8)
+                    let (mmr_res, hist_res) = tokio::join!(
+                        fetch_player_mmr_ext(http, limiter, cache, &session.shard, &hdr, puuid, force_refresh_stats, true),
+                        fetch_recent_match_ids_ext(http, limiter, cache, &session.shard, &hdr, puuid, 8, force_refresh_stats, true)
                     );
-                    mmr_ref.lock().await.insert(puuid.to_lowercase(), mmr);
-                    hist_ref.lock().await.insert(puuid.clone(), hist);
+                    match mmr_res {
+                        Ok(mmr) => {
+                            mmr_ref.lock().await.insert(puuid.to_lowercase(), mmr);
+                        }
+                        Err(e) if e.is_unauthorized() => {
+                            *auth_ref.lock().await = Some(e);
+                        }
+                        Err(_) => {
+                            if let Some(stale) = cache.get_cached_mmr(puuid, i64::MAX) {
+                                mmr_ref.lock().await.insert(puuid.to_lowercase(), stale);
+                            }
+                        }
+                    }
+                    match hist_res {
+                        Ok(hist) => {
+                            hist_ref.lock().await.insert(puuid.clone(), hist);
+                        }
+                        Err(e) if e.is_unauthorized() => {
+                            *auth_ref.lock().await = Some(e);
+                        }
+                        Err(_) => {
+                            if let Some(stale) = cache.get_cached_match_history(puuid, i64::MAX) {
+                                hist_ref.lock().await.insert(puuid.clone(), stale);
+                            }
+                        }
+                    }
                 }
             });
             futures_util::future::join_all(tasks).await;
         }
     );
+    if let Some(err) = auth_err.into_inner() {
+        return Err(err);
+    }
     if !session.game_name.trim().is_empty() {
         names
             .entry(session.puuid.to_lowercase())
@@ -1531,7 +1623,7 @@ pub async fn build_pregame_snapshot(
     let can_select_agent = select_active && !my_selection_state.eq_ignore_ascii_case("locked");
     let can_quit_match = select_active;
 
-    PreGameSnapshot {
+    Ok(PreGameSnapshot {
         match_id,
         map_name: map_meta
             .as_ref()
@@ -1552,7 +1644,7 @@ pub async fn build_pregame_snapshot(
         my_selection_state,
         allies,
         detected_stacks,
-    }
+    })
 }
 
 fn outcomes_from_rr_trend(trend: &[CompetitiveMatchUpdate]) -> Vec<i8> {
@@ -1560,7 +1652,9 @@ fn outcomes_from_rr_trend(trend: &[CompetitiveMatchUpdate]) -> Vec<i8> {
         .iter()
         .take(5)
         .map(|u| {
-            if u.rr_delta > 0 {
+            if u.is_draw {
+                0
+            } else if u.won || u.rr_delta > 0 {
                 1
             } else if u.rr_delta < 0 {
                 -1
@@ -1577,7 +1671,7 @@ fn outcomes_from_competitive_matches(matches: &[MatchHistoryItem]) -> Vec<i8> {
         .filter(|m| m.queue_id.trim().eq_ignore_ascii_case("competitive"))
         .take(5)
         .map(|m| {
-            if m.my_team_rounds == m.enemy_team_rounds {
+            if m.is_draw || (!m.won && m.my_team_rounds == m.enemy_team_rounds) {
                 0
             } else if m.won {
                 1
@@ -1598,6 +1692,9 @@ pub fn resolve_recent_outcomes(
 ) -> Vec<i8> {
     if !mmr.recent_outcomes.is_empty() {
         return mmr.recent_outcomes.iter().take(5).copied().collect();
+    }
+    if mmr.recent_results_loaded {
+        return Vec::new();
     }
     if !mmr.recent_results.is_empty() {
         return mmr
@@ -1638,239 +1735,312 @@ pub async fn poll_live_state(
 ) -> Result<LiveState, MyValError> {
     let client_version = cache.riot_client_version();
     let headers = build_riot_headers(session, &client_version)?;
+    let last_live_meta_key = format!("live_fetched_match_{}", session.puuid.to_lowercase());
+    let prev_live_match_id = cache.get_meta(&last_live_meta_key).ok().flatten().unwrap_or_default();
 
     // 1. Core-Game first
     if let Some(cg_player) = get_coregame_player(http, limiter, session, &headers).await? {
         let match_id = cg_player.match_id;
-        let (cg_match, cg_loadouts) = tokio::join!(
+        let force_fresh_for_match = !prev_live_match_id.eq_ignore_ascii_case(&match_id);
+        let (cg_match_res, cg_loadouts) = tokio::join!(
             get_coregame_match(http, limiter, session, &headers, &match_id),
             get_coregame_loadouts(http, limiter, session, &headers, &match_id)
         );
-        let cg_match = cg_match?;
-        let raw_loadouts: Vec<RawCoreGameLoadoutEntry> = cg_loadouts
-            .ok()
-            .flatten()
-            .map(|r| r.loadouts)
-            .unwrap_or_default();
-
-        let puuids: Vec<String> = cg_match.players.iter().map(|p| p.subject.clone()).collect();
-        let mut names = fetch_names_batched(http, limiter, cache, &session.shard, &headers, &puuids).await;
-        if !session.game_name.trim().is_empty() {
-            names
-                .entry(session.puuid.to_lowercase())
-                .or_insert_with(|| (session.game_name.clone(), session.tag_line.clone()));
-        }
-
-        let mmr_map: Mutex<HashMap<String, PlayerMmrSummary>> = Mutex::new(HashMap::new());
-        let history_map: Mutex<HashMap<String, Vec<String>>> = Mutex::new(HashMap::new());
-
-        let tasks = puuids.iter().map(|puuid| {
-            let mmr_ref = &mmr_map;
-            let hist_ref = &history_map;
-            let hdr = headers.clone();
-            async move {
-                let (mmr, hist) = tokio::join!(
-                    fetch_player_mmr(http, limiter, cache, &session.shard, &hdr, puuid),
-                    fetch_recent_match_ids(http, limiter, cache, &session.shard, &hdr, puuid, 8)
-                );
-                mmr_ref.lock().await.insert(puuid.to_lowercase(), mmr);
-                hist_ref.lock().await.insert(puuid.clone(), hist);
-            }
-        });
-        let (_, my_live_party_puuids) = tokio::join!(
-            futures_util::future::join_all(tasks),
-            fetch_my_live_party_puuids(http, limiter, session, &headers),
-        );
-
-        let mmr_done = mmr_map.into_inner();
-        let hist_done = history_map.into_inner();
-
-        let player_teams: Vec<(String, String)> = cg_match
-            .players
-            .iter()
-            .map(|p| (p.subject.clone(), p.team_id.clone()))
-            .collect();
-        let detected_stacks = resolve_detected_party_groups(
-            http,
-            limiter,
-            cache,
-            session,
-            &headers,
-            &player_teams,
-            &hist_done,
-            my_live_party_puuids.as_deref(),
-            Some(&match_id),
-        )
-        .await;
-
-        let mut stack_by_puuid: HashMap<String, &PartyGroup> = HashMap::new();
-        for g in &detected_stacks {
-            for p in &g.member_puuids {
-                stack_by_puuid.insert(p.to_lowercase(), g);
-            }
-        }
-
-        let my_team_id = cg_match
-            .players
-            .iter()
-            .find(|p| p.subject.eq_ignore_ascii_case(&session.puuid))
-            .map(|p| p.team_id.clone())
-            .unwrap_or_else(|| "Blue".to_string());
-
-        let map_meta = cache.lookup_map_by_url_or_id(&cg_match.map_id);
-        let mut my_team = Vec::new();
-        let mut enemy_team = Vec::new();
-        let mut tier_sum = 0i32;
-        let mut ranked_count = 0i32;
-
-        let total_players = cg_match.players.len();
-        for (idx, p) in cg_match.players.into_iter().enumerate() {
-            let is_me = p.subject.eq_ignore_ascii_case(&session.puuid);
-            cache.cache_player_identity_meta(
-                &p.subject,
-                Some(&p.player_identity.player_card_id),
-                None,
-                Some(p.player_identity.account_level),
-            );
-            let agent = cache.lookup_agent(&p.character_id);
-            let agent_name = agent
-                .as_ref()
-                .map(|a| a.display_name.clone())
-                .unwrap_or_else(|| "Agent".to_string());
-            let agent_icon = agent.and_then(|a| a.display_icon);
-            let card_icon = cache
-                .lookup_player_card(&p.player_identity.player_card_id)
-                .and_then(|c| c.small_art.or(c.wide_art));
-            let mmr = mmr_done
-                .get(&p.subject.to_lowercase())
-                .cloned()
+        let cg_match = match cg_match_res {
+            Ok(m) => Some(m),
+            Err(MyValError::NotInSession) => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(cg_match) = cg_match {
+            let raw_loadouts: Vec<RawCoreGameLoadoutEntry> = cg_loadouts
+                .ok()
+                .flatten()
+                .map(|r| r.loadouts)
                 .unwrap_or_default();
-            let recent_outcomes = resolve_recent_outcomes(cache, &p.subject, is_me, &mmr);
-            let recent_results: Vec<bool> = recent_outcomes.iter().map(|&o| o > 0).collect();
-            if mmr.current_rank.tier >= 3 {
-                tier_sum += mmr.current_rank.tier;
-                ranked_count += 1;
+
+            let provisioning_flow = cg_match.provisioning_flow;
+            let raw_queue_id = cg_match
+                .matchmaking_data
+                .map(|d| d.queue_id.trim().to_string())
+                .unwrap_or_default();
+            let queue_id = if provisioning_flow.eq_ignore_ascii_case("CustomGame") {
+                "custom".to_string()
+            } else if raw_queue_id.is_empty() {
+                "match".to_string()
+            } else {
+                raw_queue_id
+            };
+
+            let puuids: Vec<String> = cg_match.players.iter().map(|p| p.subject.clone()).collect();
+            let mut names = fetch_names_batched(http, limiter, cache, &session.shard, &headers, &puuids).await;
+            if !session.game_name.trim().is_empty() {
+                names
+                    .entry(session.puuid.to_lowercase())
+                    .or_insert_with(|| (session.game_name.clone(), session.tag_line.clone()));
             }
-            let stack_opt = stack_by_puuid.get(&p.subject.to_lowercase());
-            let loadout_entry = resolve_coregame_loadout_for_player(
-                &raw_loadouts,
-                &p.subject,
-                &p.character_id,
-                idx,
-                total_players,
-            );
-            if is_me {
-                let live_guns = extract_live_gun_map(loadout_entry);
-                let live_sprays = extract_live_spray_list(loadout_entry);
-                if !live_guns.is_empty() || !live_sprays.is_empty() {
-                    let _ = cache.put_live_match_guns(
-                        &session.puuid,
-                        &CachedLiveMatchGuns {
-                            match_id: match_id.clone(),
-                            guns: live_guns,
-                            sprays: live_sprays,
-                        },
+
+            let mmr_map: Mutex<HashMap<String, PlayerMmrSummary>> = Mutex::new(HashMap::new());
+            let history_map: Mutex<HashMap<String, Vec<String>>> = Mutex::new(HashMap::new());
+            let auth_err: Mutex<Option<MyValError>> = Mutex::new(None);
+
+            let tasks = puuids.iter().map(|puuid| {
+                let mmr_ref = &mmr_map;
+                let hist_ref = &history_map;
+                let auth_ref = &auth_err;
+                let hdr = headers.clone();
+                async move {
+                    let (mmr_res, hist_res) = tokio::join!(
+                        fetch_player_mmr_ext(http, limiter, cache, &session.shard, &hdr, puuid, force_fresh_for_match, true),
+                        fetch_recent_match_ids_ext(http, limiter, cache, &session.shard, &hdr, puuid, 8, force_fresh_for_match, true)
                     );
+                    match mmr_res {
+                        Ok(mmr) => {
+                            mmr_ref.lock().await.insert(puuid.to_lowercase(), mmr);
+                        }
+                        Err(e) if e.is_unauthorized() => {
+                            *auth_ref.lock().await = Some(e);
+                        }
+                        Err(_) => {
+                            if let Some(stale) = cache.get_cached_mmr(puuid, i64::MAX) {
+                                mmr_ref.lock().await.insert(puuid.to_lowercase(), stale);
+                            }
+                        }
+                    }
+                    match hist_res {
+                        Ok(hist) => {
+                            hist_ref.lock().await.insert(puuid.clone(), hist);
+                        }
+                        Err(e) if e.is_unauthorized() => {
+                            *auth_ref.lock().await = Some(e);
+                        }
+                        Err(_) => {
+                            if let Some(stale) = cache.get_cached_match_history(puuid, i64::MAX) {
+                                hist_ref.lock().await.insert(puuid.clone(), stale);
+                            }
+                        }
+                    }
+                }
+            });
+            let (_, my_live_party_puuids) = tokio::join!(
+                futures_util::future::join_all(tasks),
+                fetch_my_live_party_puuids(http, limiter, session, &headers),
+            );
+            if let Some(err) = auth_err.into_inner() {
+                return Err(err);
+            }
+            if force_fresh_for_match {
+                let _ = cache.set_meta(&last_live_meta_key, &match_id);
+            }
+
+            let mmr_done = mmr_map.into_inner();
+            let hist_done = history_map.into_inner();
+
+            let detected_stacks = if is_non_party_queue(&queue_id) {
+                Vec::new()
+            } else {
+                let player_teams: Vec<(String, String)> = cg_match
+                    .players
+                    .iter()
+                    .map(|p| (p.subject.clone(), p.team_id.clone()))
+                    .collect();
+                resolve_detected_party_groups(
+                    http,
+                    limiter,
+                    cache,
+                    session,
+                    &headers,
+                    &player_teams,
+                    &hist_done,
+                    my_live_party_puuids.as_deref(),
+                    Some(&match_id),
+                )
+                .await
+            };
+
+            let mut stack_by_puuid: HashMap<String, &PartyGroup> = HashMap::new();
+            for g in &detected_stacks {
+                for p in &g.member_puuids {
+                    stack_by_puuid.insert(p.to_lowercase(), g);
                 }
             }
-            let scouted = ScoutedPlayer {
-                puuid: p.subject.clone(),
-                display_name: format_display_name(
+
+            let my_team_id = cg_match
+                .players
+                .iter()
+                .find(|p| p.subject.eq_ignore_ascii_case(&session.puuid))
+                .map(|p| p.team_id.clone())
+                .unwrap_or_else(|| "Blue".to_string());
+
+            let map_meta = cache.lookup_map_by_url_or_id(&cg_match.map_id);
+            let mut my_team = Vec::new();
+            let mut enemy_team = Vec::new();
+            let mut tier_sum = 0i32;
+            let mut ranked_count = 0i32;
+
+            let total_players = cg_match.players.len();
+            for (idx, p) in cg_match.players.into_iter().enumerate() {
+                let is_me = p.subject.eq_ignore_ascii_case(&session.puuid);
+                cache.cache_player_identity_meta(
                     &p.subject,
-                    &names,
-                    p.player_identity.incognito,
+                    Some(&p.player_identity.player_card_id),
+                    None,
+                    Some(p.player_identity.account_level),
+                );
+                let agent = cache.lookup_agent(&p.character_id);
+                let agent_name = agent
+                    .as_ref()
+                    .map(|a| a.display_name.clone())
+                    .unwrap_or_else(|| "Agent".to_string());
+                let agent_icon = agent.and_then(|a| a.display_icon);
+                let card_icon = cache
+                    .lookup_player_card(&p.player_identity.player_card_id)
+                    .and_then(|c| c.small_art.or(c.wide_art));
+                let mmr = mmr_done
+                    .get(&p.subject.to_lowercase())
+                    .cloned()
+                    .unwrap_or_default();
+                let recent_outcomes = resolve_recent_outcomes(cache, &p.subject, is_me, &mmr);
+                let recent_results: Vec<bool> = recent_outcomes.iter().map(|&o| o > 0).collect();
+                if mmr.current_rank.tier >= 3 {
+                    tier_sum += mmr.current_rank.tier;
+                    ranked_count += 1;
+                }
+                let stack_opt = stack_by_puuid.get(&p.subject.to_lowercase());
+                let loadout_entry = resolve_coregame_loadout_for_player(
+                    &raw_loadouts,
+                    &p.subject,
+                    &p.character_id,
+                    idx,
+                    total_players,
+                );
+                if is_me {
+                    let live_guns = extract_live_gun_map(loadout_entry);
+                    let live_sprays = extract_live_spray_list(loadout_entry);
+                    if !live_guns.is_empty() || !live_sprays.is_empty() {
+                        let _ = cache.put_live_match_guns(
+                            &session.puuid,
+                            &CachedLiveMatchGuns {
+                                match_id: match_id.clone(),
+                                guns: live_guns,
+                                sprays: live_sprays,
+                            },
+                        );
+                    }
+                }
+                let scouted = ScoutedPlayer {
+                    puuid: p.subject.clone(),
+                    display_name: format_display_name(
+                        &p.subject,
+                        &names,
+                        p.player_identity.incognito,
+                        is_me,
+                        &agent_name,
+                    ),
+                    team_id: p.team_id.clone(),
+                    agent_uuid: p.character_id,
+                    agent_name,
+                    agent_icon,
+                    player_card_icon: card_icon,
+                    account_level: visible_account_level(
+                        p.player_identity.account_level,
+                        p.player_identity.hide_account_level,
+                        is_me,
+                    ),
+                    incognito: p.player_identity.incognito,
+                    hide_account_level: p.player_identity.hide_account_level,
                     is_me,
-                    &agent_name,
-                ),
-                team_id: p.team_id.clone(),
-                agent_uuid: p.character_id,
-                agent_name,
-                agent_icon,
-                player_card_icon: card_icon,
-                account_level: visible_account_level(
-                    p.player_identity.account_level,
-                    p.player_identity.hide_account_level,
-                    is_me,
-                ),
-                incognito: p.player_identity.incognito,
-                hide_account_level: p.player_identity.hide_account_level,
-                is_me,
-                current_rank: mmr.current_rank,
-                peak_rank: mmr.peak_rank,
-                recent_results,
-                recent_outcomes,
-                party_group_id: stack_opt.map(|g| g.group_id.clone()),
-                party_group_label: stack_opt.map(|g| g.label.clone()),
-                party_group_size: stack_opt.map(|g| g.member_puuids.len() as u32).unwrap_or(1),
-                equipped_skins: extract_skins_for_subject(cache, loadout_entry),
-            };
-            if scouted.team_id.eq_ignore_ascii_case(&my_team_id) {
-                my_team.push(scouted);
-            } else {
-                enemy_team.push(scouted);
+                    current_rank: mmr.current_rank,
+                    peak_rank: mmr.peak_rank,
+                    recent_results,
+                    recent_outcomes,
+                    party_group_id: stack_opt.map(|g| g.group_id.clone()),
+                    party_group_label: stack_opt.map(|g| g.label.clone()),
+                    party_group_size: stack_opt.map(|g| g.member_puuids.len() as u32).unwrap_or(1),
+                    equipped_skins: extract_skins_for_subject(cache, loadout_entry),
+                };
+                if scouted.team_id.eq_ignore_ascii_case(&my_team_id) {
+                    my_team.push(scouted);
+                } else {
+                    enemy_team.push(scouted);
+                }
             }
+
+            let avg_tier = if ranked_count > 0 {
+                (tier_sum as f64 / ranked_count as f64).round() as i32
+            } else {
+                0
+            };
+            let avg_rank_name = build_rank_info(cache, avg_tier, 0).tier_name;
+            let server_name = friendly_server_pod(&cg_match.game_pod_id);
+            let my_starting_side = if my_team_id.eq_ignore_ascii_case("Red") {
+                "Attacking".to_string()
+            } else if my_team_id.eq_ignore_ascii_case("Blue") {
+                "Defending".to_string()
+            } else {
+                String::new()
+            };
+
+            return Ok(LiveState::CoreGame(CoreGameSnapshot {
+                match_id,
+                map_name: map_meta
+                    .as_ref()
+                    .map(|m| m.display_name.clone())
+                    .unwrap_or_else(|| "Active Match".to_string()),
+                map_splash: map_meta.and_then(|m| m.list_view_icon.or(m.splash)),
+                queue_id,
+                provisioning_flow,
+                server_name,
+                my_starting_side,
+                average_lobby_rank_name: avg_rank_name,
+                my_team,
+                enemy_team,
+                detected_stacks,
+            }));
         }
-
-        let avg_tier = if ranked_count > 0 {
-            (tier_sum as f64 / ranked_count as f64).round() as i32
-        } else {
-            0
-        };
-        let avg_rank_name = build_rank_info(cache, avg_tier, 0).tier_name;
-        let server_name = friendly_server_pod(&cg_match.game_pod_id);
-        let my_starting_side = if my_team_id.eq_ignore_ascii_case("Red") {
-            "Attacking".to_string()
-        } else if my_team_id.eq_ignore_ascii_case("Blue") {
-            "Defending".to_string()
-        } else {
-            String::new()
-        };
-
-        return Ok(LiveState::CoreGame(CoreGameSnapshot {
-            match_id,
-            map_name: map_meta
-                .as_ref()
-                .map(|m| m.display_name.clone())
-                .unwrap_or_else(|| "Active Match".to_string()),
-            map_splash: map_meta.and_then(|m| m.list_view_icon.or(m.splash)),
-            queue_id: cg_match
-                .matchmaking_data
-                .map(|d| d.queue_id)
-                .filter(|q| !q.is_empty())
-                .unwrap_or_else(|| "competitive".to_string()),
-            provisioning_flow: cg_match.provisioning_flow,
-            server_name,
-            my_starting_side,
-            average_lobby_rank_name: avg_rank_name,
-            my_team,
-            enemy_team,
-            detected_stacks,
-        }));
     }
 
     // 2. Pre-Game (Allies ONLY)
     if let Some(pg_player) = get_pregame_player(http, limiter, session, &headers).await? {
         let match_id = pg_player.match_id;
-        let pg_match = get_pregame_match(http, limiter, session, &headers, &match_id).await?;
-        let snap = build_pregame_snapshot(
-            http,
-            limiter,
-            cache,
-            session,
-            &headers,
-            match_id,
-            pg_match,
-        )
-        .await;
-        return Ok(LiveState::PreGame(snap));
+        let force_fresh_for_match = !prev_live_match_id.eq_ignore_ascii_case(&match_id);
+        let pg_match_res = get_pregame_match(http, limiter, session, &headers, &match_id).await;
+        let pg_match = match pg_match_res {
+            Ok(m) => Some(m),
+            Err(MyValError::NotInSession) => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(pg_match) = pg_match {
+            let snap = try_build_pregame_snapshot(
+                http,
+                limiter,
+                cache,
+                session,
+                &headers,
+                match_id.clone(),
+                pg_match,
+                force_fresh_for_match,
+            )
+            .await?;
+            if force_fresh_for_match {
+                let _ = cache.set_meta(&last_live_meta_key, &match_id);
+            }
+            return Ok(LiveState::PreGame(snap));
+        }
     }
 
     // 3. Party
     if let Some(party_player) = get_party_player(http, limiter, session, &headers).await? {
         cache.clear_live_match_guns(&session.puuid);
-        let raw_party = get_party(http, limiter, session, &headers, &party_player.current_party_id).await?;
-        let snap = build_party_snapshot(http, limiter, cache, session, &headers, raw_party).await;
-        return Ok(LiveState::InParty(snap));
+        if !party_player.current_party_id.trim().is_empty() {
+            match get_party(http, limiter, session, &headers, &party_player.current_party_id).await {
+                Ok(raw_party) => {
+                    let snap = build_party_snapshot(http, limiter, cache, session, &headers, raw_party).await;
+                    return Ok(LiveState::InParty(snap));
+                }
+                Err(MyValError::NotInSession) => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     // 4. Idle

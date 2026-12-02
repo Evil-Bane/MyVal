@@ -883,6 +883,7 @@ mod tests {
             recent_results: vec![true, false],
             recent_outcomes: vec![1, -1],
             recent_results_loaded: true,
+            act_history: vec![],
         };
         cache.put_cached_mmr(&mmr).unwrap();
         assert_eq!(cache.get_cached_mmr("p-1", 600).unwrap().current_rank.rr, 64);
@@ -1181,9 +1182,9 @@ mod tests {
             );
             if idx == 0 {
                 sockets.insert(
-                    "3ad1b2b2-acdb-4524-852f-954a77ddae05".to_string(),
+                    "3ad1b2b2-acdb-4524-852f-954a76ddae0a".to_string(),
                     RawCoreLoadoutSocket {
-                        id: "3ad1b2b2-acdb-4524-852f-954a77ddae05".to_string(),
+                        id: "3ad1b2b2-acdb-4524-852f-954a76ddae0a".to_string(),
                         item: RawSocketItem {
                             id: "s1-chroma-2".to_string(),
                             type_id: String::new(),
@@ -1291,7 +1292,7 @@ mod tests {
                                     },
                                     "3AD1B2B2-ACDB-4524-852F-954A77DDAE05": {
                                         "ID": "3AD1B2B2-ACDB-4524-852F-954A77DDAE05",
-                                        "Item": { "ID": "chroma-kuro-purple", "TypeID": "3ad1b2b2-acdb-4524-852f-954a77ddae05" }
+                                        "Item": { "ID": "chroma-kuro-purple", "TypeID": "3ad1b2b2-acdb-4524-852f-954a76ddae0a" }
                                     }
                                 }
                             },
@@ -1476,18 +1477,21 @@ mod tests {
 
         let raw_json = r#"{
             "Matches": [
-                { "MatchID": "m1", "TierAfterUpdate": 15, "TierBeforeUpdate": 15, "RankedRatingEarned": 22 },
-                { "MatchID": "m2", "TierAfterUpdate": 15, "TierBeforeUpdate": 15, "RankedRatingEarned": -17 },
-                { "MatchID": "m3", "TierAfterUpdate": 15, "TierBeforeUpdate": 15, "RankedRatingEarned": 0 },
-                { "MatchID": "m-place", "TierAfterUpdate": 0, "TierBeforeUpdate": 0, "RankedRatingEarned": 0 },
-                { "MatchID": "m4", "TierAfterUpdate": 16, "TierBeforeUpdate": 15, "RankedRatingEarned": 0 },
-                { "MatchID": "m5", "TierAfterUpdate": 14, "TierBeforeUpdate": 15, "RankedRatingEarned": 0 },
-                { "MatchID": "m6", "TierAfterUpdate": 15, "TierBeforeUpdate": 15, "RankedRatingEarned": 19 }
+                { "MatchID": "m1", "MapID": "/Game/Maps/Ascent/Ascent", "TierAfterUpdate": 15, "TierBeforeUpdate": 15, "RankedRatingEarned": 22 },
+                { "MatchID": "dodge-1", "MapID": "", "TierAfterUpdate": 15, "TierBeforeUpdate": 15, "RankedRatingEarned": -3 },
+                { "MatchID": "m2", "MapID": "/Game/Maps/Bind/Bind", "TierAfterUpdate": 15, "TierBeforeUpdate": 15, "RankedRatingEarned": -17 },
+                { "MatchID": "m3", "MapID": "/Game/Maps/Haven/Haven", "TierAfterUpdate": 15, "TierBeforeUpdate": 15, "RankedRatingEarned": 0 },
+                { "MatchID": "m-place-fin", "MapID": "/Game/Maps/Lotus/Lotus", "TierAfterUpdate": 15, "TierBeforeUpdate": 0, "RankedRatingEarned": 0 },
+                { "MatchID": "m-reset", "MapID": "", "TierAfterUpdate": 0, "TierBeforeUpdate": 15, "RankedRatingEarned": 0 },
+                { "MatchID": "m-place", "MapID": "/Game/Maps/Split/Split", "TierAfterUpdate": 0, "TierBeforeUpdate": 0, "RankedRatingEarned": 0 },
+                { "MatchID": "m4", "MapID": "/Game/Maps/Split/Split", "TierAfterUpdate": 16, "TierBeforeUpdate": 15, "RankedRatingEarned": 0, "CompetitiveMovement": "PROMOTED" },
+                { "MatchID": "m5", "MapID": "/Game/Maps/Sunset/Sunset", "TierAfterUpdate": 15, "TierBeforeUpdate": 15, "RankedRatingEarned": 0, "CompetitiveMovement": "RANK_SHIELD" },
+                { "MatchID": "m6", "MapID": "/Game/Maps/Pearl/Pearl", "TierAfterUpdate": 15, "TierBeforeUpdate": 15, "RankedRatingEarned": 19 }
             ]
         }"#;
         let parsed: RawCompUpdatesLightResponse = serde_json::from_str(raw_json).unwrap();
         let outcomes = extract_recent_comp_outcomes(&parsed.matches, 5);
-        // Win (+22), Loss (-17), Draw (0 same tier), skips unranked placement, Promotion (0), Demotion (0); capped at 5
+        // Win (+22), skips dodge (-3 empty MapID), Loss (-17), Draw (0 same tier), skips placement/reset, Promotion (+0 PROMOTED), Rank Shield (0 RANK_SHIELD -> Loss); capped at 5
         assert_eq!(outcomes, vec![1, -1, 0, 1, -1]);
 
         let cache = LocalCache::open(":memory:").unwrap();
@@ -1760,9 +1764,9 @@ mod tests {
             },
         );
         cg_sockets.insert(
-            "3ad1b2b2-acdb-4524-852f-954a77ddae05".into(),
+            "3ad1b2b2-acdb-4524-852f-954a76ddae0a".into(),
             RawCoreLoadoutSocket {
-                id: "3ad1b2b2-acdb-4524-852f-954a77ddae05".into(),
+                id: "3ad1b2b2-acdb-4524-852f-954a76ddae0a".into(),
                 item: RawSocketItem { id: "chroma-red".into(), type_id: String::new() },
             },
         );
@@ -2214,5 +2218,282 @@ mod tests {
         assert!(res.is_err());
         assert_eq!(raw.active_expressions[2].type_id, ITEM_TYPE_FLEX);
         assert_eq!(raw.active_expressions[2].asset_id, "flex-panda");
+    }
+
+    #[test]
+    fn test_is_unauthorized_riot_error_and_merge_cookie_headers() {
+        use crate::auth::merge_cookie_headers;
+        use crate::rate_limit::is_unauthorized_riot_error;
+
+        assert!(is_unauthorized_riot_error(401, ""));
+        assert!(is_unauthorized_riot_error(400, r#"{"errorCode":"BAD_CLAIMS"}"#));
+        assert!(is_unauthorized_riot_error(403, r#"{"message":"token_expired"}"#));
+        assert!(!is_unauthorized_riot_error(400, r#"{"errorCode":"INVALID_INPUT"}"#));
+        assert!(!is_unauthorized_riot_error(503, "Service Unavailable"));
+
+        let initial = "ssid=old-ssid; csid=old-csid; tdid=keep-tdid";
+        let merged = merge_cookie_headers(
+            initial,
+            &[
+                "ssid=new-ssid; Path=/; HttpOnly; Secure".to_string(),
+                "csid=deleted; Max-Age=0".to_string(),
+                "sub=user-sub; SameSite=None".to_string(),
+            ],
+        );
+        assert!(merged.contains("ssid=new-ssid"));
+        assert!(!merged.contains("old-ssid"));
+        assert!(!merged.contains("csid="));
+        assert!(merged.contains("tdid=keep-tdid"));
+        assert!(merged.contains("sub=user-sub"));
+    }
+
+    #[test]
+    fn test_union_find_prevents_transitive_merge_on_party_conflict() {
+        use crate::cache::CachedMatchPartyMap;
+        use crate::live::detect_party_groups;
+        use std::collections::HashMap;
+
+        let players = vec![
+            ("A".to_string(), "Blue".to_string()),
+            ("B".to_string(), "Blue".to_string()),
+            ("C".to_string(), "Blue".to_string()),
+        ];
+        let mut hist = HashMap::new();
+        hist.insert("A".to_string(), vec!["m1".to_string()]);
+        hist.insert("B".to_string(), vec!["m1".to_string(), "m2".to_string()]);
+        hist.insert("C".to_string(), vec!["m1".to_string(), "m2".to_string()]);
+
+        let mut maps = HashMap::new();
+        // M1 (latest for A, B, C): A and B were duo ("party-1"), C was solo ("party-solo").
+        // M2: B and C happened to share party ("party-old").
+        // Anti-conflict guard must NOT transitively merge C with A+B into a 3-stack!
+        maps.insert(
+            "m1".to_string(),
+            CachedMatchPartyMap {
+                queue_id: "competitive".into(),
+                player_parties: HashMap::from([
+                    ("a".to_string(), "party-1".to_string()),
+                    ("b".to_string(), "party-1".to_string()),
+                    ("c".to_string(), "party-solo".to_string()),
+                ]),
+            },
+        );
+        maps.insert(
+            "m2".to_string(),
+            CachedMatchPartyMap {
+                queue_id: "competitive".into(),
+                player_parties: HashMap::from([
+                    ("b".to_string(), "party-old".to_string()),
+                    ("c".to_string(), "party-old".to_string()),
+                ]),
+            },
+        );
+
+        let groups = detect_party_groups(&players, &hist, &maps, None, None);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].label, "DUO A");
+        assert_eq!(groups[0].member_puuids, vec!["A", "B"]);
+    }
+
+    #[test]
+    fn test_match_detail_kast_clutches_duels_economy_and_party_badges() {
+        use crate::career::parse_match_detail_json_for_test;
+
+        let cache = LocalCache::open(":memory:").unwrap();
+        let raw_json = r#"{
+            "matchInfo": {
+                "matchId": "match-1",
+                "mapId": "/Game/Maps/Ascent/Ascent",
+                "gameLengthMillis": 1800000,
+                "gameStartMillis": 1700000000000,
+                "queueID": "competitive",
+                "provisioningFlow": "Matchmaking",
+                "isRanked": true
+            },
+            "teams": [
+                { "teamId": "Blue", "won": true, "roundsWon": 2 },
+                { "teamId": "Red", "won": false, "roundsWon": 0 }
+            ],
+            "players": [
+                {
+                    "subject": "me",
+                    "gameName": "Me",
+                    "tagLine": "1",
+                    "teamId": "Blue",
+                    "partyId": "p-duo",
+                    "characterId": "agent-1",
+                    "stats": {
+                        "score": 600,
+                        "roundsPlayed": 2,
+                        "kills": 3,
+                        "deaths": 1,
+                        "assists": 1,
+                        "abilityCasts": { "grenadeCasts": 2, "ability1Casts": 3, "ability2Casts": 1, "ultimateCasts": 1 }
+                    }
+                },
+                {
+                    "subject": "ally",
+                    "gameName": "Ally",
+                    "tagLine": "2",
+                    "teamId": "Blue",
+                    "partyId": "p-duo",
+                    "characterId": "agent-2",
+                    "stats": { "score": 200, "roundsPlayed": 2, "kills": 1, "deaths": 1, "assists": 1 }
+                },
+                {
+                    "subject": "opp1",
+                    "gameName": "OppOne",
+                    "tagLine": "3",
+                    "teamId": "Red",
+                    "partyId": "p-solo1",
+                    "characterId": "agent-3",
+                    "stats": { "score": 300, "roundsPlayed": 2, "kills": 1, "deaths": 2, "assists": 0 }
+                },
+                {
+                    "subject": "opp2",
+                    "gameName": "OppTwo",
+                    "tagLine": "4",
+                    "teamId": "Red",
+                    "partyId": "p-solo2",
+                    "characterId": "agent-4",
+                    "stats": { "score": 150, "roundsPlayed": 2, "kills": 1, "deaths": 2, "assists": 0 }
+                }
+            ],
+            "roundResults": [
+                {
+                    "roundNum": 0,
+                    "roundResult": "Eliminated",
+                    "roundCeremony": "CeremonyClutch",
+                    "winningTeam": "Blue",
+                    "bombPlanter": "me",
+                    "playerStats": [
+                        {
+                            "subject": "me",
+                            "economy": { "loadoutValue": 900, "spent": 800, "remaining": 0 },
+                            "damage": [{ "receiver": "opp1", "damage": 150, "headshots": 1, "bodyshots": 1, "legshots": 0 }],
+                            "kills": [
+                                { "roundTime": 12000, "killer": "me", "victim": "opp1", "assistants": [], "finishingDamage": { "damageType": "Weapon", "damageItem": "" } },
+                                { "roundTime": 18000, "killer": "me", "victim": "opp2", "assistants": [], "finishingDamage": { "damageType": "Weapon", "damageItem": "" } }
+                            ]
+                        },
+                        {
+                            "subject": "ally",
+                            "economy": { "loadoutValue": 800 },
+                            "damage": [],
+                            "kills": []
+                        },
+                        {
+                            "subject": "opp1",
+                            "economy": { "loadoutValue": 800 },
+                            "damage": [],
+                            "kills": []
+                        },
+                        {
+                            "subject": "opp2",
+                            "economy": { "loadoutValue": 800 },
+                            "damage": [{ "receiver": "ally", "damage": 150, "headshots": 1, "bodyshots": 0, "legshots": 0 }],
+                            "kills": [
+                                { "roundTime": 10000, "killer": "opp2", "victim": "ally", "assistants": [], "finishingDamage": { "damageType": "Weapon", "damageItem": "" } }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "roundNum": 1,
+                    "roundResult": "Defused",
+                    "roundCeremony": "CeremonyDefault",
+                    "winningTeam": "Blue",
+                    "bombDefuser": "ally",
+                    "playerStats": [
+                        {
+                            "subject": "me",
+                            "economy": { "loadoutValue": 4300 },
+                            "damage": [{ "receiver": "opp2", "damage": 120, "headshots": 0, "bodyshots": 3, "legshots": 0 }],
+                            "kills": [
+                                { "roundTime": 20000, "killer": "me", "victim": "opp2", "assistants": ["ally"], "finishingDamage": { "damageType": "Weapon", "damageItem": "" } }
+                            ]
+                        },
+                        {
+                            "subject": "ally",
+                            "economy": { "loadoutValue": 4100 },
+                            "damage": [{ "receiver": "opp1", "damage": 150, "headshots": 1, "bodyshots": 0, "legshots": 0 }],
+                            "kills": [
+                                { "roundTime": 21000, "killer": "ally", "victim": "opp1", "assistants": ["me"], "finishingDamage": { "damageType": "Weapon", "damageItem": "" } }
+                            ]
+                        },
+                        {
+                            "subject": "opp1",
+                            "economy": { "loadoutValue": 1200 },
+                            "damage": [{ "receiver": "me", "damage": 150, "headshots": 1, "bodyshots": 0, "legshots": 0 }],
+                            "kills": [
+                                { "roundTime": 19500, "killer": "opp1", "victim": "me", "assistants": [], "finishingDamage": { "damageType": "Weapon", "damageItem": "" } }
+                            ]
+                        },
+                        {
+                            "subject": "opp2",
+                            "economy": { "loadoutValue": 1100 },
+                            "damage": [],
+                            "kills": []
+                        }
+                    ]
+                }
+            ]
+        }"#;
+
+        let detail = parse_match_detail_json_for_test(&cache, "me", raw_json);
+        assert_eq!(detail.my_party_label.as_deref(), Some("DUO"));
+        assert_eq!(detail.party_groups.len(), 1);
+        assert_eq!(detail.party_groups[0].label, "DUO");
+
+        let me = detail.scoreboard.iter().find(|p| p.is_me).unwrap();
+        assert_eq!(me.party_group_size, 2);
+        assert_eq!(me.plants, 1);
+        assert_eq!(me.clutches_attempts, 1);
+        assert_eq!(me.clutches_won, 1);
+        assert_eq!(me.multikills_2k, 1);
+        assert_eq!(me.ability_casts_total, 7);
+        assert_eq!(me.kast_percent, 100.0);
+        assert_eq!(me.damage_delta_per_round, 60); // (270 - 150) / 2
+
+        let ally = detail.scoreboard.iter().find(|p| p.puuid == "ally").unwrap();
+        assert_eq!(ally.defuses, 1);
+        assert_eq!(ally.kast_percent, 50.0); // Died round 0 untraded, assisted+killed+defused round 1
+
+        assert_eq!(detail.rounds[0].ceremony, "Clutch");
+        assert_eq!(detail.rounds[0].my_team_buy_type, "Pistol");
+        assert_eq!(detail.rounds[1].my_team_buy_type, "Full Buy");
+        assert_eq!(detail.rounds[1].enemy_team_buy_type, "Eco");
+        assert!(!detail.duels.is_empty());
+    }
+
+    #[test]
+    fn test_custom_queue_and_deathmatch_acs() {
+        use crate::career::parse_match_detail_json_for_test;
+
+        let cache = LocalCache::open(":memory:").unwrap();
+        let custom_json = r#"{
+            "matchInfo": { "matchId": "c1", "queueID": "", "provisioningFlow": "CustomGame", "isRanked": false },
+            "teams": [{ "teamId": "Blue", "won": true, "roundsWon": 13 }, { "teamId": "Red", "won": false, "roundsWon": 5 }],
+            "players": [
+                { "subject": "p1", "teamId": "Blue", "partyId": "p-custom", "stats": { "score": 3600, "roundsPlayed": 18, "kills": 20, "deaths": 10, "assists": 4 } },
+                { "subject": "p2", "teamId": "Blue", "partyId": "p-custom", "stats": { "score": 1800, "roundsPlayed": 18, "kills": 10, "deaths": 10, "assists": 4 } }
+            ],
+            "roundResults": []
+        }"#;
+        let custom = parse_match_detail_json_for_test(&cache, "p1", custom_json);
+        assert_eq!(custom.queue_id, "custom");
+        assert!(custom.party_groups.is_empty());
+
+        let dm_json = r#"{
+            "matchInfo": { "matchId": "dm1", "queueID": "deathmatch", "provisioningFlow": "Matchmaking", "isRanked": false },
+            "teams": [{ "teamId": "p1", "won": true, "roundsWon": 40 }, { "teamId": "p2", "won": false, "roundsWon": 32 }],
+            "players": [
+                { "subject": "p1", "teamId": "p1", "stats": { "score": 40, "roundsPlayed": 1, "kills": 40, "deaths": 18, "assists": 2 } },
+                { "subject": "p2", "teamId": "p2", "stats": { "score": 32, "roundsPlayed": 1, "kills": 32, "deaths": 22, "assists": 1 } }
+            ],
+            "roundResults": []
+        }"#;
+        let dm = parse_match_detail_json_for_test(&cache, "p1", dm_json);
+        assert_eq!(dm.scoreboard.iter().find(|p| p.puuid == "p1").unwrap().acs, 40);
     }
 }

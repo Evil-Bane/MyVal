@@ -257,6 +257,27 @@ fun ExplorerScreen(
             }
         }
 
+        if (uiState.assetError != null && !uiState.isSyncingAssets) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(ValRed.copy(alpha = 0.14f))
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = uiState.assetError,
+                    color = ValRed,
+                    fontSize = 11.5.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onSyncAssets) {
+                    Text("Retry", color = ValCyan, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+
         // 3 Clean Sections: Skins / Agents / Maps
         Row(
             modifier = Modifier

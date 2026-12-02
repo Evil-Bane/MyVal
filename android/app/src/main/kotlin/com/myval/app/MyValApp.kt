@@ -26,6 +26,10 @@ import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Storefront
+import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -35,6 +39,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -43,6 +48,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
@@ -62,6 +68,7 @@ import com.myval.app.ui.career.PlayerProfileScreen
 import com.myval.app.ui.career.PlayerSearchBottomSheet
 import com.myval.app.ui.components.AboutUpdateBottomSheet
 import com.myval.app.ui.components.AccountsManagerBottomSheet
+import com.myval.app.ui.components.SharpButtonShape
 import com.myval.app.ui.components.TacticalSplashScreen
 import com.myval.app.ui.components.UpdateAvailableDialog
 import com.myval.app.ui.components.tactileScale
@@ -73,7 +80,9 @@ import com.myval.app.ui.theme.ObsidianBg
 import com.myval.app.ui.theme.SurfaceCard
 import com.myval.app.ui.theme.SurfaceElevated
 import com.myval.app.ui.theme.SurfaceStroke
+import com.myval.app.ui.theme.TextPrimary
 import com.myval.app.ui.theme.TextSecondary
+import com.myval.app.ui.theme.ValAmber
 import com.myval.app.ui.theme.ValRed
 import kotlinx.coroutines.launch
 import uniffi.myval_ffi.LiveState
@@ -101,8 +110,10 @@ fun MyValApp(vm: MyValViewModel = viewModel()) {
     )
     val currentPageIndex by remember { derivedStateOf { pagerState.currentPage } }
 
-    // Keep screen awake ONLY during active live Agent Select / In-Game matches to save battery elsewhere
-    val keepScreenOn = uiState.liveState is LiveState.PreGame || uiState.liveState is LiveState.CoreGame
+    // Keep screen awake ONLY during active live Agent Select / In-Game matches while on Live Hub in foreground
+    val keepScreenOn = uiState.isAppForegrounded &&
+        uiState.selectedTab == AppTab.LIVE &&
+        (uiState.liveState is LiveState.PreGame || uiState.liveState is LiveState.CoreGame)
     DisposableEffect(context, keepScreenOn) {
         val window = (context as? Activity)?.window
         if (keepScreenOn) {
@@ -127,10 +138,17 @@ fun MyValApp(vm: MyValViewModel = viewModel()) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(pagerState.settledPage) {
-        val targetTab = tabs[pagerState.settledPage]
+    LaunchedEffect(pagerState.currentPage) {
+        val targetTab = tabs[pagerState.currentPage]
         if (uiState.selectedTab != targetTab) {
             vm.selectTab(targetTab)
+        }
+    }
+
+    LaunchedEffect(uiState.selectedTab) {
+        val desired = uiState.selectedTab.ordinal
+        if (pagerState.currentPage != desired && !pagerState.isScrollInProgress) {
+            pagerState.animateScrollToPage(desired)
         }
     }
 
@@ -162,12 +180,61 @@ fun MyValApp(vm: MyValViewModel = viewModel()) {
         AccountsManagerBottomSheet(
             accounts = uiState.savedAccounts,
             activePuuid = uiState.session?.puuid,
+            isSessionExpired = uiState.isSessionExpired,
             onDismiss = vm::closeAccountsSheet,
             onSwitchAccount = vm::switchAccount,
             onAddAnotherAccount = vm::openAddAccountLogin,
             onRefreshCurrentAccount = vm::refreshActiveAccount,
             onRemoveAccount = vm::removeAccount,
             onSignOutAll = vm::signOut,
+        )
+    }
+
+    if (uiState.showSessionExpiredPopup) {
+        AlertDialog(
+            onDismissRequest = vm::dismissSessionExpiredPopup,
+            containerColor = SurfaceCard,
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.WarningAmber,
+                    contentDescription = null,
+                    tint = ValAmber,
+                )
+            },
+            title = {
+                Text(
+                    text = "Riot Session Expired",
+                    color = TextPrimary,
+                    fontWeight = FontWeight.Black,
+                    fontSize = 17.sp,
+                )
+            },
+            text = {
+                Text(
+                    text = uiState.sessionExpiredMessage
+                        ?: "Your Riot login session expired and could not be silently renewed. Cached Career, Store & Arsenal data stay available offline — sign in again to resume live updates.",
+                    color = TextSecondary,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = vm::reauthenticateExpiredAccount,
+                    shape = SharpButtonShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ValRed,
+                        contentColor = TextPrimary,
+                    ),
+                ) {
+                    Text("Sign In Again", fontWeight = FontWeight.Black)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = vm::dismissSessionExpiredPopup) {
+                    Text("Stay Offline", color = TextSecondary, fontWeight = FontWeight.SemiBold)
+                }
+            },
         )
     }
 
@@ -379,6 +446,8 @@ fun MyValApp(vm: MyValViewModel = viewModel()) {
                     profile = uiState.inspectedPlayerProfile,
                     isLoading = uiState.isLoadingPlayerProfile,
                     error = uiState.playerProfileError,
+                    isSessionExpired = uiState.isSessionExpired,
+                    onOpenLogin = vm::openRiotLogin,
                     onClose = vm::closePlayerProfile,
                     onRefresh = vm::refreshInspectedPlayerProfile,
                     onOpenSearch = vm::openPlayerSearch,

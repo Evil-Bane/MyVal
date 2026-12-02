@@ -62,6 +62,7 @@ import com.myval.app.ui.theme.ValRed
 fun AccountsManagerBottomSheet(
     accounts: List<StoredAccountRecord>,
     activePuuid: String?,
+    isSessionExpired: Boolean = false,
     onDismiss: () -> Unit,
     onSwitchAccount: (String) -> Unit,
     onAddAnotherAccount: () -> Unit,
@@ -127,8 +128,9 @@ fun AccountsManagerBottomSheet(
                     items(accounts, key = { it.puuid }) { acc ->
                         val isActive = activePuuid != null && acc.puuid.equals(activePuuid, ignoreCase = true)
                         val isExpired = acc.expiresAtEpochSecs > 0L && nowEpochSecs >= acc.expiresAtEpochSecs
+                        val needsReauth = acc.needsReauth || (isActive && isSessionExpired) || (isExpired && acc.ssoCookies.isNullOrBlank())
                         val rankColor = acc.rankColorHex?.let { parseHexColor(it, ValCyan) } ?: ValCyan
-                        val borderColor = if (isActive) ValCyan else SurfaceStroke
+                        val borderColor = if (needsReauth) ValRed else if (isActive) ValCyan else SurfaceStroke
 
                         Surface(
                             color = SurfaceElevated,
@@ -188,13 +190,13 @@ fun AccountsManagerBottomSheet(
                                     val subParts = buildList {
                                         add(acc.shard.uppercase())
                                         acc.rankTierName?.let { add(it) }
-                                        if (isExpired && acc.ssoCookies.isNullOrBlank()) {
+                                        if (needsReauth) {
                                             add("Re-auth needed")
                                         }
                                     }
                                     Text(
                                         text = subParts.joinToString(" • "),
-                                        color = if (isExpired && acc.ssoCookies.isNullOrBlank()) ValAmber else rankColor,
+                                        color = if (needsReauth) ValAmber else rankColor,
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
@@ -204,7 +206,11 @@ fun AccountsManagerBottomSheet(
 
                                 Spacer(modifier = Modifier.width(6.dp))
                                 if (isActive) {
-                                    TacticalBadge("ACTIVE", ValGreen)
+                                    if (needsReauth) {
+                                        TacticalBadge("EXPIRED", ValRed)
+                                    } else {
+                                        TacticalBadge("ACTIVE", ValGreen)
+                                    }
                                     Spacer(modifier = Modifier.width(2.dp))
                                     IconButton(
                                         onClick = onRefreshCurrentAccount,

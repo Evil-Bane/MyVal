@@ -65,6 +65,7 @@ import com.myval.app.ui.components.AccountSwitcherChip
 import com.myval.app.ui.components.AuthRequiredCard
 import com.myval.app.ui.components.LiveNetworkStatusBar
 import com.myval.app.ui.components.MyValPullToRefreshBox
+import com.myval.app.ui.components.SessionExpiredBanner
 import com.myval.app.ui.components.SharpChipShape
 import com.myval.app.ui.components.TacticalBadge
 import com.myval.app.ui.components.formatDuration
@@ -140,7 +141,15 @@ fun StoreScreen(
             isSlow = uiState.isNetworkSlow,
         )
 
-        if (uiState.storeError != null) {
+        if (uiState.session != null && uiState.isSessionExpired && uiState.storefront != null) {
+            SessionExpiredBanner(
+                message = uiState.sessionExpiredMessage
+                    ?: "Riot session expired — showing cached Storefront. Sign in again to refresh offers.",
+                onOpenLogin = onOpenLogin,
+                onOpenAccounts = onOpenAccounts.takeIf { uiState.savedAccounts.size > 1 },
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+        } else if (uiState.storeError != null && uiState.storefront != null) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -186,32 +195,41 @@ fun StoreScreen(
                     .padding(24.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                val err = uiState.storeError
-                if (err != null && !uiState.isLoadingStore) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Text(
-                            text = "Failed to load Riot Store",
-                            color = TextPrimary,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 15.sp,
-                        )
-                        Text(
-                            text = err,
-                            color = TextSecondary,
-                            fontSize = 12.sp,
-                        )
-                        Button(
-                            onClick = onRefreshStore,
-                            colors = ButtonDefaults.buttonColors(containerColor = ValRed),
-                        ) {
-                            Text("Retry", fontWeight = FontWeight.Bold)
-                        }
-                    }
+                if (uiState.isSessionExpired) {
+                    SessionExpiredBanner(
+                        message = uiState.sessionExpiredMessage
+                            ?: "Your Riot session expired. Sign in again to load your Daily Shop & Vault.",
+                        onOpenLogin = onOpenLogin,
+                        onOpenAccounts = onOpenAccounts.takeIf { uiState.savedAccounts.size > 1 },
+                    )
                 } else {
-                    CircularProgressIndicator(color = ValRed)
+                    val err = uiState.storeError
+                    if (err != null && !uiState.isLoadingStore) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = "Failed to load Riot Store",
+                                color = TextPrimary,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                            )
+                            Text(
+                                text = err,
+                                color = TextSecondary,
+                                fontSize = 12.sp,
+                            )
+                            Button(
+                                onClick = onRefreshStore,
+                                colors = ButtonDefaults.buttonColors(containerColor = ValRed),
+                            ) {
+                                Text("Retry", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    } else {
+                        CircularProgressIndicator(color = ValRed)
+                    }
                 }
             }
             return
