@@ -11,6 +11,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import uniffi.myval_ffi.FfiException
 
 /**
@@ -24,48 +25,55 @@ class SessionKeepAliveWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
-        val store = SecureSessionStore(applicationContext)
-        val vault = store.loadVault()
-        if (vault.accounts.isEmpty()) return Result.success()
+        return try {
+            val store = SecureSessionStore(applicationContext)
+            val vault = store.loadVault()
+            if (vault.accounts.isEmpty()) return Result.success()
 
-        val engine = EngineHolder.get(applicationContext)
-        var shouldRetryTransient = false
+            val engine = EngineHolder.get(applicationContext)
+            var shouldRetryTransient = false
 
-        for (account in vault.accounts) {
-            val cookies = account.ssoCookies?.takeIf { it.isNotBlank() } ?: continue
-            if (account.needsReauth) continue
+            for (account in vault.accounts) {
+                val cookies = account.ssoCookies?.takeIf { it.isNotBlank() } ?: continue
+                if (account.needsReauth) continue
 
-            val outcome = runCatching {
-                engine.refreshSessionStateless(
-                    cookieHeader = cookies,
-                    userAgent = vault.webUserAgent,
-                    fallbackRegion = account.region,
-                    fallbackShard = account.shard,
-                )
-            }
-
-            outcome.onSuccess { bundle ->
-                if (bundle.session.puuid.equals(account.puuid, ignoreCase = true)) {
-                    store.updateRefreshedCredentials(
-                        puuid = account.puuid,
-                        summary = bundle.session,
-                        sessionJson = bundle.sessionJson,
-                        mergedCookies = bundle.mergedCookies,
+                val outcome = runCatching {
+                    engine.refreshSessionStateless(
+                        cookieHeader = cookies,
+                        userAgent = vault.webUserAgent,
+                        fallbackRegion = account.region,
+                        fallbackShard = account.shard,
                     )
-                    Log.d("MyValKeepAlive", "Background refresh kept session alive for ${bundle.session.riotId}")
                 }
-            }.onFailure { err ->
-                if (err is FfiException.Unauthorized) {
-                    store.markAccountNeedsReauth(account.puuid, needsReauth = true)
-                    Log.w("MyValKeepAlive", "Background refresh saw expired cookies for ${account.riotId}")
-                } else {
-                    shouldRetryTransient = true
-                    Log.w("MyValKeepAlive", "Transient error keeping session alive for ${account.riotId}: ${err.message}")
+
+                outcome.onSuccess { bundle ->
+                    if (bundle.session.puuid.equals(account.puuid, ignoreCase = true)) {
+                        store.updateRefreshedCredentials(
+                            puuid = account.puuid,
+                            summary = bundle.session,
+                            sessionJson = bundle.sessionJson,
+                            mergedCookies = bundle.mergedCookies,
+                        )
+                        Log.d("MyValKeepAlive", "Background refresh kept session alive for ${bundle.session.riotId}")
+                    }
+                }.onFailure { err ->
+                    if (err is FfiException.Unauthorized) {
+                        store.markAccountNeedsReauth(account.puuid, needsReauth = true)
+                        Log.w("MyValKeepAlive", "Background refresh saw expired cookies for ${account.riotId}")
+                    } else {
+                        shouldRetryTransient = true
+                        Log.w("MyValKeepAlive", "Transient error keeping session alive for ${account.riotId}: ${err.message}")
+                    }
                 }
             }
-        }
 
-        return if (shouldRetryTransient) Result.retry() else Result.success()
+            if (shouldRetryTransient) Result.retry() else Result.success()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.w("MyValKeepAlive", "Unexpected error in SessionKeepAliveWorker: ${t.message}")
+            Result.retry()
+        }
     }
 
     companion object {

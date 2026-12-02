@@ -372,8 +372,8 @@ internal fun MatchReplayAndScoreboardView(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            if (detail.myPartyLabel != null) {
-                TacticalBadge(detail.myPartyLabel!!, ValPurple)
+            detail.myPartyLabel?.takeIf { it.isNotBlank() }?.let { partyLabel ->
+                TacticalBadge(partyLabel, ValPurple)
             }
         }
 
@@ -477,7 +477,7 @@ internal fun MatchReplayAndScoreboardView(
                                     teamScore = detail.myTeamScore,
                                 )
                             }
-                            itemsIndexed(allies, key = { _, p -> "ally_${p.puuid}" }) { idx, p ->
+                            itemsIndexed(allies, key = { idx, p -> "ally_${idx}_${p.puuid}" }) { idx, p ->
                                 MatchScoreboardPlayerCard(
                                     player = p,
                                     rankPosition = idx + 1,
@@ -502,7 +502,7 @@ internal fun MatchReplayAndScoreboardView(
                                     teamScore = detail.enemyTeamScore,
                                 )
                             }
-                            itemsIndexed(enemies, key = { _, p -> "enemy_${p.puuid}" }) { idx, p ->
+                            itemsIndexed(enemies, key = { idx, p -> "enemy_${idx}_${p.puuid}" }) { idx, p ->
                                 MatchScoreboardPlayerCard(
                                     player = p,
                                     rankPosition = idx + 1,
@@ -518,7 +518,7 @@ internal fun MatchReplayAndScoreboardView(
                             }
                         }
                     } else {
-                        itemsIndexed(sortedScoreboard, key = { _, p -> "lb_${p.puuid}" }) { idx, p ->
+                        itemsIndexed(sortedScoreboard, key = { idx, p -> "lb_${idx}_${p.puuid}" }) { idx, p ->
                             val isAlly = p.teamId.equals(detail.myTeamId, ignoreCase = true)
                             val isTeamMvp = p.puuid != matchMvpPuuid &&
                                 (p.puuid == allyMvpPuuid || p.puuid == enemyMvpPuuid)
@@ -602,7 +602,7 @@ internal fun MatchReplayAndScoreboardView(
                         item {
                             DuelsSummaryBanner(duels = detail.duels)
                         }
-                        items(detail.duels, key = { it.opponentPuuid }) { duel ->
+                        itemsIndexed(detail.duels, key = { idx, it -> "duel_${idx}_${it.opponentPuuid}" }) { _, duel ->
                             DuelOpponentRowCard(
                                 duel = duel,
                                 onInspectOpponent = { onInspectPlayer(duel.opponentPuuid, duel.opponentName) },
@@ -706,8 +706,8 @@ private fun MatchHeroCard(
                     ) {
                         TacticalBadge(friendlyQueueLabel(detail.queueId).uppercase(), ValCyan)
                         TacticalBadge(resultTag, resultAccent)
-                        if (!detail.myPartyLabel.isNullOrBlank()) {
-                            TacticalBadge(detail.myPartyLabel!!, ValPurple)
+                        detail.myPartyLabel?.takeIf { it.isNotBlank() }?.let { partyLabel ->
+                            TacticalBadge(partyLabel, ValPurple)
                         }
                     }
                     Text(
@@ -2190,8 +2190,8 @@ private fun MatchScoreboardPlayerCard(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false),
                         )
-                        if (!player.partyGroupLabel.isNullOrBlank()) {
-                            TacticalBadge(player.partyGroupLabel!!, stackAccent ?: ValPurple)
+                        player.partyGroupLabel?.takeIf { it.isNotBlank() }?.let { partyLabel ->
+                            TacticalBadge(partyLabel, stackAccent ?: ValPurple)
                         }
                     }
                     Spacer(modifier = Modifier.width(8.dp))
@@ -2648,8 +2648,8 @@ private fun DuelOpponentRowCard(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false),
                         )
-                        if (!duel.partyLabel.isNullOrBlank()) {
-                            TacticalBadge(duel.partyLabel!!, ValPurple)
+                        duel.partyLabel?.takeIf { it.isNotBlank() }?.let { partyLabel ->
+                            TacticalBadge(partyLabel, ValPurple)
                         }
                     }
                     Text(duel.opponentAgent, color = ValRed, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)

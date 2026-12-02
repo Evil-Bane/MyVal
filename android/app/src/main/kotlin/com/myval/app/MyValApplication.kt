@@ -6,13 +6,22 @@ import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.myval.app.data.SessionKeepAliveWorker
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 
 class MyValApplication : Application(), ImageLoaderFactory {
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     override fun onCreate() {
         super.onCreate()
-        runCatching { SessionKeepAliveWorker.schedule(this) }
+        val appContext = applicationContext
+        appScope.launch {
+            runCatching { SessionKeepAliveWorker.schedule(appContext) }
+        }
     }
 
     override fun newImageLoader(): ImageLoader {

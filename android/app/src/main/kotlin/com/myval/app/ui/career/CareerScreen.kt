@@ -724,7 +724,7 @@ private fun CareerContent(
             }
             item {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    items(career.agentStats, key = { it.agentName }) { ag ->
+                    itemsIndexed(career.agentStats, key = { idx, it -> "agent_${idx}_${it.agentName}" }) { _, ag ->
                         Surface(
                             color = SurfaceCard,
                             shape = RoundedCornerShape(10.dp),
@@ -844,7 +844,7 @@ private fun CareerContent(
             }
         }
 
-        items(filteredMatches, key = { it.matchId }) { item ->
+        itemsIndexed(filteredMatches, key = { idx, it -> "match_${idx}_${it.matchId}" }) { _, item ->
             MatchHistoryRowCard(
                 match = item,
                 onClick = { onSelectMatch(item.matchId) },
@@ -1135,8 +1135,8 @@ internal fun MatchHistoryRowCard(
                         if (match.isDraw) {
                             TacticalBadge("DRAW", ValDrawSlate)
                         }
-                        if (!match.partyLabel.isNullOrBlank()) {
-                            TacticalBadge(match.partyLabel!!, ValPurple)
+                        match.partyLabel?.takeIf { it.isNotBlank() }?.let { partyLabel ->
+                            TacticalBadge(partyLabel, ValPurple)
                         }
                         match.rrDelta?.let { delta ->
                             val sign = if (delta >= 0) "+" else ""
@@ -1179,7 +1179,7 @@ internal fun MapPerformanceSection(maps: List<MapPerformanceStat>) {
             color = TextSecondary,
         )
         LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(maps, key = { it.mapName }) { m ->
+            itemsIndexed(maps, key = { idx, it -> "map_${idx}_${it.mapName}" }) { _, m ->
                 val wrAccent = when {
                     m.winRatePercent >= 55.0 -> ValGreen
                     m.winRatePercent < 45.0 -> ValRed

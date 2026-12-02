@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -1230,7 +1231,7 @@ private fun PartyView(
             }
         }
 
-        items(party.members, key = { it.puuid }) { member ->
+        itemsIndexed(party.members, key = { idx, it -> "party_${idx}_${it.puuid}" }) { _, member ->
             Surface(
                 color = SurfaceCard,
                 shape = RoundedCornerShape(10.dp),
@@ -1408,7 +1409,7 @@ private fun PreGameView(
             }
         }
 
-        items(snapshot.allies, key = { it.puuid }) { ally ->
+        itemsIndexed(snapshot.allies, key = { idx, it -> "pregame_ally_${idx}_${it.puuid}" }) { _, ally ->
             val isLocked = ally.selectionState.equals("locked", ignoreCase = true)
             val isHovering = ally.agentUuid.isNotBlank() && !isLocked
             val rankColor = parseHexColor(ally.currentRank.colorHex, ValCyan)
@@ -2081,7 +2082,7 @@ private fun CoreGameView(
                 TeamSectionHeader("YOUR TEAM", ValCyan)
             }
 
-            items(snapshot.myTeam, key = { "ally-${it.puuid}" }) { player ->
+            itemsIndexed(snapshot.myTeam, key = { idx, it -> "ally-${idx}-${it.puuid}" }) { _, player ->
                 val isExpanded = expandedPlayers[player.puuid] == true
                 ScoutedPlayerCard(
                     player = player,
@@ -2097,7 +2098,7 @@ private fun CoreGameView(
                 TeamSectionHeader("ENEMY TEAM", ValRed)
             }
 
-            items(snapshot.enemyTeam, key = { "enemy-${it.puuid}" }) { player ->
+            itemsIndexed(snapshot.enemyTeam, key = { idx, it -> "enemy-${idx}-${it.puuid}" }) { _, player ->
                 val isExpanded = expandedPlayers[player.puuid] == true
                 ScoutedPlayerCard(
                     player = player,
@@ -2865,7 +2866,7 @@ private fun EquippedSkinsDrawer(
             )
         } else {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(skins, key = { "${it.weaponName}-${it.skinName}" }) { skin ->
+                itemsIndexed(skins, key = { idx, it -> "skin-${idx}-${it.weaponName}-${it.skinName}" }) { _, skin ->
                     val c = parseHexColor(skin.tierColor, ValCyan)
                     Surface(
                         color = SurfaceElevated,

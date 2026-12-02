@@ -13,7 +13,9 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import java.security.GeneralSecurityException
 import java.security.KeyException
+import java.security.ProviderException
 
 data class StoredAccountRecord(
     val puuid: String,
@@ -320,20 +322,24 @@ class SecureSessionStore(context: Context) {
 
     private fun encryptString(plaintext: String): String {
         return try {
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
-            val iv = cipher.iv
-            val ciphertext = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
-            "${Base64.encodeToString(iv, Base64.NO_WRAP)}:${Base64.encodeToString(ciphertext, Base64.NO_WRAP)}"
-        } catch (ex: KeyException) {
+            sealWithCurrentKey(plaintext)
+        } catch (_: GeneralSecurityException) {
             // Reset permanently invalidated/corrupted KeyStore entry and retry once cleanly
             resetSecretKey()
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
-            val iv = cipher.iv
-            val ciphertext = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
-            "${Base64.encodeToString(iv, Base64.NO_WRAP)}:${Base64.encodeToString(ciphertext, Base64.NO_WRAP)}"
+            sealWithCurrentKey(plaintext)
+        } catch (_: ProviderException) {
+            // Reset hardware KeyStore entry if keystore daemon threw an invalidation error
+            resetSecretKey()
+            sealWithCurrentKey(plaintext)
         }
+    }
+
+    private fun sealWithCurrentKey(plaintext: String): String {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
+        val iv = cipher.iv
+        val ciphertext = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+        return "${Base64.encodeToString(iv, Base64.NO_WRAP)}:${Base64.encodeToString(ciphertext, Base64.NO_WRAP)}"
     }
 
     private fun decryptStringOutcome(payload: String): DecryptOutcome {
