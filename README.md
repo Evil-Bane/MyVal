@@ -81,7 +81,7 @@
 ## Install in 20 Seconds
 
 ### Option 1 — Direct APK Download (Recommended)
-1. Download `MyVal-v1.0.8-arm64-v8a.apk` from [**Latest Releases**](https://github.com/Evil-Bane/MyVal/releases/latest) (or via [evil-bane.github.io/MyVal](https://evil-bane.github.io/MyVal/)).
+1. Download `MyVal-v1.0.9-arm64-v8a.apk` from [**Latest Releases**](https://github.com/Evil-Bane/MyVal/releases/latest) (or via [evil-bane.github.io/MyVal](https://evil-bane.github.io/MyVal/)).
 2. Tap the downloaded APK on Android to install.
 3. **Seamless 1-Tap Updates:** Future releases show up inside the app so you can update cleanly in 1 tap.
 

@@ -67,6 +67,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -1804,7 +1805,11 @@ private fun ExpandedReplayCanvasAndTimeline(
                                     modifier = Modifier.weight(1f, fill = false),
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
-                                if (!k.weaponIcon.isNullOrBlank()) {
+                                val weaponIconUrl = k.weaponIcon
+                                if (!weaponIconUrl.isNullOrBlank()) {
+                                    // Valorant killstream weapon silhouettes point left natively;
+                                    // mirror them horizontally so the barrel points from killer -> victim.
+                                    val mirrorWeapon = shouldMirrorKillFeedWeaponIcon(weaponIconUrl)
                                     Box(
                                         modifier = Modifier
                                             .clip(SharpChipShape)
@@ -1814,11 +1819,14 @@ private fun ExpandedReplayCanvasAndTimeline(
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         AsyncImage(
-                                            model = k.weaponIcon,
+                                            model = weaponIconUrl,
                                             contentDescription = k.weaponName,
                                             modifier = Modifier
                                                 .height(14.dp)
-                                                .widthIn(min = 16.dp, max = 46.dp),
+                                                .widthIn(min = 16.dp, max = 46.dp)
+                                                .then(
+                                                    if (mirrorWeapon) Modifier.graphicsLayer { scaleX = -1f } else Modifier,
+                                                ),
                                             contentScale = ContentScale.Fit,
                                         )
                                     }
@@ -2883,6 +2891,18 @@ private fun PerfStatBox(
 }
 
 private fun formatSignedInt(value: Int): String = if (value >= 0) "+$value" else "$value"
+
+/**
+ * Returns `true` when [iconUrl] represents a weapon/melee kill-stream silhouette.
+ * Valorant API weapon silhouettes face left, so the replay kill feed mirrors them horizontally
+ * to point from killer (left) toward victim (right), leaving agent ability icons unflipped.
+ */
+internal fun shouldMirrorKillFeedWeaponIcon(iconUrl: String?): Boolean {
+    val clean = iconUrl?.trim() ?: return false
+    if (clean.isEmpty()) return false
+    return clean.contains("/weapons/", ignoreCase = true) ||
+        clean.contains("killstream", ignoreCase = true)
+}
 
 private fun sortScoreboardPlayers(
     players: List<ScoreboardPlayer>,

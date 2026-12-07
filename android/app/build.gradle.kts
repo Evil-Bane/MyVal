@@ -29,8 +29,8 @@ android {
     applicationId = "com.myval.app"
     minSdk = 26
     targetSdk = 36
-    versionCode = 19
-    versionName = "1.0.8"
+    versionCode = 20
+    versionName = "1.0.9"
     buildConfigField("String", "GITHUB_REPO", "\"Evil-Bane/MyVal\"")
     ndk {
       abiFilters += listOf("arm64-v8a")
